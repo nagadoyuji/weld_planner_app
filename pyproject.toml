@@ -1,0 +1,59 @@
+# ==============================================================================
+# 移动焊接机器人离线全局规划与精配准扫描软件（weld_planner_app MVP v0.1）
+# 说明：采用分层可选依赖，确保无头 Linux 服务器无需安装 Qt/GUI 包，
+#       本地 Qt 客户端无需强制编译 C++ FCL（远程连接模式零 FCL 依赖）。
+# ==============================================================================
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weld-planner-app"
+version = "0.1.0"
+description = "移动焊接机器人（Q2B + JAKA Zu7 + 弯颈焊枪 + IL-PF170）离线全局规划与精配准扫描 C/S 演示软件"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pydantic>=2.7",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+# 无头规划内核依赖（Linux 服务器与 WSL2 后端默认安装原生 C++ python-fcl）
+core = [
+    "scipy>=1.11",
+    "trimesh>=4.0",
+    "vtk>=9.3",
+    "python-fcl>=0.7",
+]
+# FastAPI 无头服务端依赖
+server = [
+    "fastapi>=0.111",
+    "uvicorn>=0.30",
+    "websockets>=12.0",
+    "httpx>=0.27",
+]
+# Windows / Linux 本地 GPU 3D Qt 客户端依赖
+client = [
+    "PySide6>=6.7",
+    "pyvista>=0.44",
+    "pyvistaqt>=0.11",
+    "vtk>=9.3",
+    "httpx>=0.27",
+]
+# 开发与自动化测试依赖
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["shared*", "core*", "server*", "client_qt*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v --tb=short"

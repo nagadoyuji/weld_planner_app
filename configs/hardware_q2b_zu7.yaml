@@ -1,0 +1,185 @@
+# ==============================================================================
+# 文件：configs/hardware_q2b_zu7.yaml
+# 版本：0.1.0-draft
+# 用途：移动焊接机器人硬件装配、运动学、质量归一化、碰撞包络与稳定门禁单一真源
+# 适用组合：Q2B 四激光版 + JAKA Zu7 + 35° 内弯鹅颈外置气冷焊枪 + 英莱 IL-PF170
+#
+# 核验依据：
+#   1. 《JAKA Zu 硬件用户手册-zh-V3.6_20240312》p.20–21, 31, 40, 42
+#   2. 仓库资产：assets/urdf/jaka_zu7.urdf、assets/meshes/jaka_zu7/*.STL
+#   3. 仓库资产：assets/meshes/q2b/q2b_kinematics_inertia.json（13 连杆真实 CAD）
+#   4. 既有外参基线：仿真/weld_ws/src/weld_sim/config/q25_zu3_bent_torch.yaml
+# ==============================================================================
+
+config_version: "0.1.0-draft"
+profile_id: "q2b_zu7_bent35_ilpf170"
+
+# ------------------------------------------------------------------------------
+# 1. 移动平台（Q2B 四激光版四足机器人）与机械臂安装外参
+# ------------------------------------------------------------------------------
+robot:
+  dog_model: "Q2B 001 002 四足机器人-四激光版 (Real CAD)"
+  dog_meshes_dir: "assets/meshes/q2b"
+  dog_inertia_file: "assets/meshes/q2b/q2b_kinematics_inertia.json"
+  # 整机自重（kg）：机身含电池与四激光雷达 36.5 kg + 四条腿 4 × 6.0 kg = 60.5 kg
+  dog_mass_kg: 60.5
+  # base_link 原点至平整背板顶面的实测高度（m）
+  deck_top_z_m: 0.0814
+  # 机身及前后四激光雷达防护栏的 FCL 碰撞盒尺寸 [长X, 宽Y, 高Z] 与中心偏移（m）
+  dog_body_box_size_m: [0.950, 0.340, 0.200]
+  dog_body_box_center_xyz_m: [-0.007, 0.0, -0.018]
+
+  # 机器狗 base_link -> 机械臂底座 world 的刚体安装外参（m / rad，固定轴 XYZ）
+  dog_to_arm_xyz_m: [0.22, 0.0, 0.0814]
+  dog_to_arm_rpy_rad: [0.0, 0.0, 0.0]
+
+  # 行进与归位默认折叠收臂姿态（度，[J1..J6]）
+  # 说明：J1=+90° 折叠可抵消 Zu7 Link_2（归一化后 10.26 kg）沿 -Z 偏置 0.143 m 引起的侧偏，
+  #       使站立静息质心更居中且相对 Q2B 机身保持 >= 8.9 mm 安全间隙。
+  home_q_deg: [90.0, 130.0, -140.0, 100.0, 90.0, 0.0]
+
+  # 附加背负质量槽位（若后续需将 CAB 7 控制柜 15.4 kg / 电池 / 焊机计入重心可直接填值）
+  extra_backpack_mass_kg: 0.0
+  extra_backpack_com_base_m: [-0.18, 0.0, 0.16]
+  mass_exclusion_note: "当前整机 84.6 kg = Q2B 60.5 kg + Zu7 22.0 kg（含电缆）+ 末端 2.1 kg；不含 CAB 7 控制柜 (15.4 kg) 与焊机/送丝机。"
+
+# ------------------------------------------------------------------------------
+# 2. JAKA Zu7 六轴机械臂（运动学、质量归一化与 STL 实测碰撞包络）
+# ------------------------------------------------------------------------------
+arm_model:
+  model_name: "JAKA Zu7"
+  urdf_path: "assets/urdf/jaka_zu7.urdf"
+  meshes_dir: "assets/meshes/jaka_zu7"
+  nominal_reach_m: 0.819          # 手册 V3.6 p.21 公称臂展（外形图精确 819.18 mm）
+  rated_payload_kg: 7.0           # 额定负载（kg）
+  base_diameter_m: 0.158          # 底座外径 158 mm（4×M8，PCD 140 mm）
+  flange_diameter_m: 0.081        # 末端法兰外径 81 mm（4×M6，PCD 50 mm）
+
+  # 【关键避坑】质量归一化：jaka_zu7.urdf 中 SolidWorks 导出连杆质量和约 91.9115 kg（失真），
+  # 内核加载时自动按 scale = real_total_mass_kg / sum(raw) ≈ 0.239361 等比缩放至 22.0000 kg。
+  urdf_raw_mass_kg: 91.9115
+  real_total_mass_kg: 22.0
+  mass_source_note: "《JAKA Zu 硬件用户手册 V3.6》p.21：Zu 7 自重（含电缆）= 22 kg（48.50 lb）"
+
+  # 严格对齐 jaka_zu7.urdf 的串联运动学参数（单位：m）
+  kinematics:
+    base_offset_m: [0.0, 0.0, 0.0]
+    D1: 0.12015
+    A2: 0.36000
+    A3: 0.30353
+    D4: 0.11501
+    D5: 0.11350
+    D6: 0.10700
+
+  # 关节硬限位（度，对齐 jaka_zu7.urdf）与控制器软门禁
+  joint_limits_deg:
+    - [-360.0, 360.0]
+    - [-85.0, 265.0]
+    - [-175.0, 175.0]
+    - [-85.0, 265.0]
+    - [-360.0, 360.0]
+    - [-360.0, 360.0]
+  min_limit_margin_deg: 5.0       # 软限位安全裕度（度）
+  max_joint_vel_deg_s: 180.0      # 手册 V3.6 p.21 J1–J6 最大关节角速度（°/s）
+  min_singularity_sv: 0.025       # 线速度雅可比最小奇异值 σ_min 防线
+
+  # URDF 原始各连杆质量与局部质心（加载时自动等比归一化至 22.0 kg）
+  link_masses_urdf_raw:
+    Link_0: { mass_kg: 4.0392, com_m: [0.00096371, 0.0, 0.019555] }
+    Link_1: { mass_kg: 15.1350, com_m: [-0.00000025, 0.0033226, -0.001509] }
+    Link_2: { mass_kg: 42.8720, com_m: [0.18000000, 0.0, -0.143080] }
+    Link_3: { mass_kg: 16.5620, com_m: [0.15515000, 0.0, -0.012576] }
+    Link_4: { mass_kg: 5.5525, com_m: [-0.00000213, -0.0058004, 0.0026717] }
+    Link_5: { mass_kg: 6.3339, com_m: [-0.00000203, -0.0028889, -0.0023424] }
+    Link_6: { mass_kg: 1.4169, com_m: [0.00002765, -0.00001349, -0.021245] }
+
+  # Zu7 8 胶囊 FCL 碰撞包络（依据 assets/meshes/jaka_zu7/*.STL 截面实测；
+  # 叠加下方 9 个末端焊枪/传感器部件构成 17 部件精确 FCL，严格超集覆盖原 12 部件模型）
+  collision_capsules:
+    - { name: "arm_Link1",        link: "Link_1", p0: [0.00, 0.000, -0.040], p1: [0.00, 0.000, 0.050], radius_m: 0.063, check_dog: false }
+    - { name: "arm_Link2_tube",   link: "Link_2", p0: [0.06, 0.000, -0.144], p1: [0.30, 0.000, -0.144], radius_m: 0.048, check_dog: true }
+    - { name: "arm_Link2_elbow",  link: "Link_2", p0: [0.35, 0.000, -0.190], p1: [0.35, 0.000, -0.095], radius_m: 0.062, check_dog: true }
+    - { name: "arm_Link3_tube",   link: "Link_3", p0: [0.06, 0.000, -0.002], p1: [0.26, 0.000, -0.002], radius_m: 0.036, check_dog: true }
+    - { name: "arm_Link3_wrist",  link: "Link_3", p0: [0.30, 0.000, -0.042], p1: [0.30, 0.000, 0.032],  radius_m: 0.044, check_dog: true }
+    - { name: "arm_Link4",        link: "Link_4", p0: [0.00, -0.045, 0.000], p1: [0.00, 0.035, 0.000],  radius_m: 0.044, check_dog: true }
+    - { name: "arm_Link5",        link: "Link_5", p0: [0.00, -0.050, 0.000], p1: [0.00, 0.045, 0.000],  radius_m: 0.044, check_dog: true }
+    - { name: "arm_Link6_flange", link: "Link_6", p0: [0.00, 0.000, -0.038], p1: [0.00, 0.000, 0.014],  radius_m: 0.042, check_dog: true }
+
+# ------------------------------------------------------------------------------
+# 3. 35° 内弯鹅颈外置式气冷自动焊枪（9 部件结构，定义在 Link_6 法兰系）
+# ------------------------------------------------------------------------------
+torch:
+  name: "external_air_cooled_35deg"
+  structure: "external_air_cooled_auto_torch"
+  tool_id: 1
+  flange_thick_m: 0.014
+  flange_radius_m: 0.041          # 适配 Zu7 Ø81 mm 末端法兰
+  bracket_offset_x_m: 0.088       # 法兰中心轴到防碰撞器中心轴径向偏置（m）
+  bracket_fwd_z_m: 0.056          # 抱箍中心前伸高度（m）
+  bracket_radius_m: 0.018
+  clutch_len_m: 0.086             # 防碰撞传感器本体总长（m）
+  clutch_front_z_m: 0.108         # 防碰撞器前端面 Z 坐标（m）
+  clutch_radius_m: 0.022
+  cable_origin_xyz_m: [0.088, 0.0, 0.022]
+  cable_end_xyz_m: [0.132, 0.0, -0.125]
+  cable_radius_m: 0.019
+  bend_deg: 35.0                  # 鹅颈绕 -Y_L6 内弯角（度）
+  neck_root_len_m: 0.015
+  neck_arc_radius_m: 0.085
+  neck_exit_len_m: 0.015
+  neck_radius_m: 0.012
+  insulator_len_m: 0.026
+  nozzle_len_m: 0.046
+  wire_stickout_m: 0.010          # 名义干伸长（m，决定焊接 TCP 位置）
+  nozzle_radius_m: 0.0115
+  tip_exempt_len_m: 0.040         # 焊接态喷嘴末端近缝免检段长度（m）
+  mass_kg: 1.65
+  centroid_in_flange_mm: [62.0, 0.0, 95.0]
+
+# ------------------------------------------------------------------------------
+# 4. 英莱 IL-PF170 线激光精配准传感器（外挂于枪颈凸侧前方）
+# ------------------------------------------------------------------------------
+laser_sensor:
+  enabled: true
+  model: "IL-PF170"
+  box_size_m: [0.0525, 0.0705, 0.1095]  # 外形尺寸 [X, Y, Z]（m）
+  lookahead_m: 0.030                    # 标称激光线落在焊接 TCP 前方 +X_tcp = 30 mm
+  standoff_m: 0.170                     # 标称工作距 170 mm
+  tilt_deg: 15.0                        # 光轴相对喷嘴轴向后倾 15°
+  fov_half_deg: 9.7                     # 扇形激光半角（度）
+  range_min_m: 0.127                    # 有效景深近界（m）
+  range_max_m: 0.253                    # 有效景深远界（m）
+  bracket_radius_m: 0.012
+  mass_kg: 0.45
+  centroid_in_flange_mm: [145.0, 0.0, 125.0]
+
+# ------------------------------------------------------------------------------
+# 5. 五档站姿与分级抗倾覆质心稳定门禁
+# ------------------------------------------------------------------------------
+stability:
+  # 作业期（焊接可达检查 + 精配准扫描执行）硬门禁
+  weld_scan_min_margin_m: 0.080
+  weld_scan_min_tip_angle_deg: 19.0
+  # 站间行进与静态收臂硬门禁
+  static_min_margin_m: 0.100
+  static_min_tip_angle_deg: 16.0
+  # Qt 3D 与仪表三色警戒线（绿 >= 21°；黄 [门禁, 21°)；红 < 门禁）
+  hud_warn_margin_m: 0.110
+  hud_warn_tip_angle_deg: 21.0
+  # 允许规划器择优的五档站姿列表（可在 UI 临时切为 ["stand"] 做对比）
+  enabled_stances: ["stand", "lean_fwd", "crouch", "crouch_lean", "kneel"]
+  stance_preference_bonus:
+    kneel: 0.05
+    crouch_lean: 0.04
+    crouch: 0.03
+    lean_fwd: 0.01
+    stand: 0.02
+
+# ------------------------------------------------------------------------------
+# 6. 碰撞与 2D 避障底盘安全阈值
+# ------------------------------------------------------------------------------
+collision:
+  min_fcl_clearance_mm: 4.0       # 全部件最小精确 FCL 安全间隙（mm）
+  min_ground_clearance_m: 0.020   # 机械臂/焊枪/传感器离地最小净空（m）
+  esdf_voxel_m: 0.018             # 一级快速筛选 3D ESDF 体素尺寸（m）
+  dog_safe_radius_m: 0.58         # 站间 2D 避障 A* 底盘膨胀半径（m）

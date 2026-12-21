@@ -1,0 +1,717 @@
+"""
+================================================================================
+文件：client_qt/widgets_panels.py
+用途：Qt 客户端左右侧功能面板：
+  1. LeftNavigatorPanel（左侧停靠区）：
+     - Tab 1「焊缝列表与工艺顺序」：支持工件/状态/关键字筛选、选中焊缝预览扫描、
+       以及给焊缝添加/调整焊接先后顺序（置顶 / 上移 / 下移 / 置底 / 重置 / 严格保序 /
+       应用秒级重排 / 按新顺序重算站位）；
+     - Tab 2「焊接站位与扫描任务树」：展示每站站姿、稳定角、FCL 间隙与按工艺序排列的
+       扫描任务，双击任意任务即触发单缝扫描预览。
+  2. RightInspectorPanel（右侧停靠区）：
+     - Tab 1「重心稳定与诊断」：三色整机重心仪表、当前精配准扫描实时位姿/Zu7 关节角/
+       FCL 间隙/焊接可达性结论、以及选中不可达焊缝的 7 类归因诊断卡；
+     - Tab 2「双口径覆盖与对比」：2×2 双口径覆盖率卡片、7 类不可达分布、前后调参对比表；
+     - Tab 3「单/多工件与参数重算」：自由勾选单工件或多工件、微调工件 Z/XY 摆放、
+       开关激光 FOV 硬约束、切换五档多站姿 vs 固定站立、调整扫描步距与工作距并提交重算。
+================================================================================
+"""
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from shared.config_models import (
+    PlanComparisonResponse,
+    ReplanRequest,
+    SeamOrderUpdateRequest,
+    WorkpiecePlacementOverride,
+)
+from shared.enums import PlannerQuality, UNREACHABLE_REASON_ORDER
+from shared.mission_models import MissionPlan, SeamReachabilityAudit
+from .animation_engine import FrameState
+from .workspace_panel import WorkspaceAssetsPanel
+
+
+class LeftNavigatorPanel(QWidget):
+    """左侧焊缝顺序编排列表 + 焊接站位与任务树面板。"""
+
+    seam_selected = Signal(str)
+    preview_seam_requested = Signal(str)
+    full_mission_requested = Signal()
+    station_selected = Signal(str)
+    apply_seam_order_requested = Signal(object)  # SeamOrderUpdateRequest
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.plan: Optional[MissionPlan] = None
+        # 维护用户正在编辑的完整有序 seam_id 列表（独立于筛选视图）
+        self.edited_seam_order: List[str] = []
+        self._audit_by_id: Dict[str, SeamReachabilityAudit] = {}
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(6)
+
+        self.tabs = QTabWidget()
+        lay.addWidget(self.tabs)
+
+        # ---- Tab 1: 焊缝列表与工艺顺序 ----
+        t_seam = QWidget()
+        sl = QVBoxLayout(t_seam)
+        sl.setContentsMargins(4, 6, 4, 4)
+        sl.setSpacing(6)
+
+        # 筛选栏
+        frow = QHBoxLayout()
+        self.cb_wp_filter = QComboBox()
+        self.cb_wp_filter.addItem('全部工件', 'all')
+        self.cb_st_filter = QComboBox()
+        self.cb_st_filter.addItem('全部状态', 'all')
+        self.cb_st_filter.addItem('可达/部分覆盖', 'reachable')
+        self.cb_st_filter.addItem('不可达', 'unreachable')
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText('搜索焊缝 ID / 原因...')
+        frow.addWidget(self.cb_wp_filter, 1)
+        frow.addWidget(self.cb_st_filter, 1)
+        sl.addLayout(frow)
+        sl.addWidget(self.ed_search)
+
+        # 焊缝表格（显示工艺顺序号、ID、状态、站位、主因）
+        self.tbl_seams = QTableWidget(0, 5)
+        self.tbl_seams.setHorizontalHeaderLabels(['工艺序', '焊缝 ID', '状态', '站位', '主因'])
+        self.tbl_seams.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_seams.setSelectionMode(QTableWidget.SingleSelection)
+        self.tbl_seams.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_seams.verticalHeader().setVisible(False)
+        hdr = self.tbl_seams.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.Stretch)
+        sl.addWidget(self.tbl_seams, 1)
+
+        # 焊缝工艺顺序调整工具组（用户新增核心需求）
+        ord_box = QGroupBox('焊缝焊接顺序编排（工艺优先级）')
+        ol = QVBoxLayout(ord_box)
+        ol.setSpacing(5)
+        btn_row = QHBoxLayout()
+        self.btn_top = QPushButton('置顶')
+        self.btn_up = QPushButton('上移 ↑')
+        self.btn_down = QPushButton('下移 ↓')
+        self.btn_bottom = QPushButton('置底')
+        self.btn_reset_ord = QPushButton('重置')
+        for b in (self.btn_top, self.btn_up, self.btn_down, self.btn_bottom, self.btn_reset_ord):
+            btn_row.addWidget(b)
+        ol.addLayout(btn_row)
+
+        self.chk_strict_order = QCheckBox('严格跨站保序（必要时拆站回访，严禁逆序施焊）')
+        ol.addWidget(self.chk_strict_order)
+
+        apply_row = QHBoxLayout()
+        self.btn_apply_fast = QPushButton('应用顺序（秒级重排）')
+        self.btn_apply_fast.setObjectName('primaryBtn')
+        self.btn_apply_replan = QPushButton('按新顺序重算站位')
+        apply_row.addWidget(self.btn_apply_fast)
+        apply_row.addWidget(self.btn_apply_replan)
+        ol.addLayout(apply_row)
+        sl.addWidget(ord_box)
+
+        # 单缝精配准扫描预览主操作按钮
+        act_row = QHBoxLayout()
+        self.btn_preview_scan = QPushButton('▶ 预览选中焊缝扫描')
+        self.btn_preview_scan.setObjectName('accentBtn')
+        self.btn_back_full = QPushButton('↺ 全流程回放')
+        act_row.addWidget(self.btn_preview_scan, 2)
+        act_row.addWidget(self.btn_back_full, 1)
+        sl.addLayout(act_row)
+
+        self.tabs.addTab(t_seam, '焊缝与工艺顺序')
+
+        # ---- Tab 2: 焊接站位与任务树 ----
+        t_st = QWidget()
+        stl = QVBoxLayout(t_st)
+        stl.setContentsMargins(4, 6, 4, 4)
+        self.tree_stations = QTreeWidget()
+        self.tree_stations.setHeaderLabels(['站位 / 扫描任务', '站姿 / 工艺序', '指标'])
+        self.tree_stations.setColumnWidth(0, 155)
+        self.tree_stations.setColumnWidth(1, 90)
+        stl.addWidget(self.tree_stations)
+        hint = QLabel('提示：单击站位定位视角，双击扫描任务直接预览该缝精配准扫描。')
+        hint.setWordWrap(True)
+        hint.setStyleSheet('color:#94a3b8; font-size:11px;')
+        stl.addWidget(hint)
+        self.tabs.addTab(t_st, '站位与任务树')
+
+        # 绑定交互信号
+        self.cb_wp_filter.currentIndexChanged.connect(self._refresh_seam_table)
+        self.cb_st_filter.currentIndexChanged.connect(self._refresh_seam_table)
+        self.ed_search.textChanged.connect(self._refresh_seam_table)
+        self.tbl_seams.itemSelectionChanged.connect(self._on_table_selection)
+        self.tbl_seams.cellDoubleClicked.connect(self._on_table_double_click)
+
+        self.btn_top.clicked.connect(lambda: self._move_selected('top'))
+        self.btn_up.clicked.connect(lambda: self._move_selected('up'))
+        self.btn_down.clicked.connect(lambda: self._move_selected('down'))
+        self.btn_bottom.clicked.connect(lambda: self._move_selected('bottom'))
+        self.btn_reset_ord.clicked.connect(self._reset_order)
+        self.btn_apply_fast.clicked.connect(lambda: self._emit_apply_order(recompute=False))
+        self.btn_apply_replan.clicked.connect(lambda: self._emit_apply_order(recompute=True))
+
+        self.btn_preview_scan.clicked.connect(self._on_preview_clicked)
+        self.btn_back_full.clicked.connect(self.full_mission_requested.emit)
+        self.tree_stations.itemClicked.connect(self._on_tree_clicked)
+        self.tree_stations.itemDoubleClicked.connect(self._on_tree_double_clicked)
+
+    def load_plan(self, plan: MissionPlan) -> None:
+        self.plan = plan
+        self._audit_by_id = {a.seam_id: a for a in plan.reachability_audit}
+        self.edited_seam_order = [a.seam_id for a in sorted(plan.reachability_audit, key=lambda x: (x.weld_order, x.seam_id))]
+        self.chk_strict_order.setChecked(bool(plan.enforce_strict_seam_order))
+
+        # 刷新工件筛选下拉框
+        self.cb_wp_filter.blockSignals(True)
+        self.cb_wp_filter.clear()
+        self.cb_wp_filter.addItem('全部工件', 'all')
+        for wid, wsum in plan.workpieces.items():
+            self.cb_wp_filter.addItem(f'{wid} ({wsum.label})', wid)
+        self.cb_wp_filter.blockSignals(False)
+
+        self._refresh_seam_table()
+        self._refresh_station_tree()
+
+    def _refresh_seam_table(self) -> None:
+        if self.plan is None:
+            return
+        cur_sid = self.selected_seam_id()
+        wp_f = self.cb_wp_filter.currentData()
+        st_f = self.cb_st_filter.currentData()
+        q = self.ed_search.text().strip().lower()
+
+        rows: List[tuple] = []
+        for idx, sid in enumerate(self.edited_seam_order, start=1):
+            a = self._audit_by_id.get(sid)
+            if a is None:
+                continue
+            if wp_f != 'all' and a.workpiece_id != wp_f:
+                continue
+            if st_f == 'reachable' and a.status.value == 'unreachable':
+                continue
+            if st_f == 'unreachable' and a.status.value != 'unreachable':
+                continue
+            if q and (q not in sid.lower() and q not in a.primary_unreachable_reason_zh.lower()):
+                continue
+            rows.append((idx, a))
+
+        self.tbl_seams.blockSignals(True)
+        self.tbl_seams.setRowCount(len(rows))
+        sel_row = -1
+        for r, (ord_num, a) in enumerate(rows):
+            if a.seam_id == cur_sid:
+                sel_row = r
+            it0 = QTableWidgetItem(f'#{ord_num}')
+            it0.setData(Qt.UserRole, a.seam_id)
+            it0.setTextAlignment(Qt.AlignCenter)
+            it1 = QTableWidgetItem(a.seam_id)
+
+            st_txt = {'covered': '全覆', 'partially_covered': '部分', 'unreachable': '不可达'}[a.status.value]
+            it2 = QTableWidgetItem(st_txt)
+            it2.setTextAlignment(Qt.AlignCenter)
+            col_hex = {'covered': '#22c55e', 'partially_covered': '#f59e0b', 'unreachable': '#ef4444'}[a.status.value]
+            if a.primary_unreachable_reason.value == 'placement_or_self_occluded':
+                col_hex = '#94a3b8'
+            elif a.primary_unreachable_reason.value == 'camera_fov_occluded':
+                col_hex = '#e879f9'
+            it2.setForeground(QColor(col_hex))
+
+            it3 = QTableWidgetItem(','.join(a.assigned_station_ids) if a.assigned_station_ids else '—')
+            it4 = QTableWidgetItem(a.primary_unreachable_reason_zh)
+            for c, it in enumerate((it0, it1, it2, it3, it4)):
+                self.tbl_seams.setItem(r, c, it)
+        self.tbl_seams.blockSignals(False)
+        if sel_row >= 0:
+            self.tbl_seams.selectRow(sel_row)
+
+    def _refresh_station_tree(self) -> None:
+        self.tree_stations.clear()
+        if self.plan is None:
+            return
+        for wid, wsum in self.plan.workpieces.items():
+            w_item = QTreeWidgetItem([f'{wid} ({wsum.station_count}站)', f'{wsum.scan_task_count}任务', f'外露{wsum.coverage.exposed_accessible.len_pct}%'])
+            self.tree_stations.addTopLevelItem(w_item)
+            for st in self.plan.weld_stations:
+                if st.workpiece_id != wid:
+                    continue
+                s_item = QTreeWidgetItem([
+                    f'[{st.exec_order}] {st.station_id}',
+                    st.stance_zh,
+                    f'{st.stability.min_tip_angle_deg}° / {st.min_fcl_clearance_mm}mm',
+                ])
+                s_item.setData(0, Qt.UserRole, ('station', st.station_id))
+                w_item.addChild(s_item)
+                for t in st.scan_tasks:
+                    t_item = QTreeWidgetItem([
+                        f'{t.seam_id}',
+                        f'工艺#{t.weld_order}',
+                        f'{t.scan_trajectory.num_waypoints}点({int(t.scan_trajectory.step_arc_m*1000)}mm)',
+                    ])
+                    t_item.setData(0, Qt.UserRole, ('seam', t.seam_id))
+                    s_item.addChild(t_item)
+            w_item.setExpanded(True)
+
+    def selected_seam_id(self) -> Optional[str]:
+        row = self.tbl_seams.currentRow()
+        if row < 0:
+            return None
+        it = self.tbl_seams.item(row, 0)
+        return it.data(Qt.UserRole) if it is not None else None
+
+    def select_seam_by_id(self, seam_id: str) -> None:
+        for r in range(self.tbl_seams.rowCount()):
+            it = self.tbl_seams.item(r, 0)
+            if it and it.data(Qt.UserRole) == seam_id:
+                self.tbl_seams.selectRow(r)
+                self.tbl_seams.scrollToItem(it)
+                return
+
+    def _move_selected(self, direction: str) -> None:
+        sid = self.selected_seam_id()
+        if not sid or sid not in self.edited_seam_order:
+            return
+        idx = self.edited_seam_order.index(sid)
+        n = len(self.edited_seam_order)
+        if direction == 'top' and idx > 0:
+            self.edited_seam_order.insert(0, self.edited_seam_order.pop(idx))
+        elif direction == 'up' and idx > 0:
+            self.edited_seam_order[idx - 1], self.edited_seam_order[idx] = self.edited_seam_order[idx], self.edited_seam_order[idx - 1]
+        elif direction == 'down' and idx < n - 1:
+            self.edited_seam_order[idx + 1], self.edited_seam_order[idx] = self.edited_seam_order[idx], self.edited_seam_order[idx + 1]
+        elif direction == 'bottom' and idx < n - 1:
+            self.edited_seam_order.append(self.edited_seam_order.pop(idx))
+        self._refresh_seam_table()
+        self.select_seam_by_id(sid)
+
+    def _reset_order(self) -> None:
+        if not self.plan:
+            return
+        self.edited_seam_order = sorted(self._audit_by_id.keys())
+        self._refresh_seam_table()
+
+    def _emit_apply_order(self, recompute: bool) -> None:
+        if not self.edited_seam_order:
+            return
+        req = SeamOrderUpdateRequest(
+            seam_order=list(self.edited_seam_order),
+            enforce_strict_seam_order=self.chk_strict_order.isChecked(),
+            recompute_stations=recompute,
+        )
+        self.apply_seam_order_requested.emit(req)
+
+    def _on_table_selection(self) -> None:
+        sid = self.selected_seam_id()
+        if sid:
+            self.seam_selected.emit(sid)
+
+    def _on_table_double_click(self, row: int, _col: int) -> None:
+        it = self.tbl_seams.item(row, 0)
+        if it:
+            self.preview_seam_requested.emit(it.data(Qt.UserRole))
+
+    def _on_preview_clicked(self) -> None:
+        sid = self.selected_seam_id()
+        if sid:
+            self.preview_seam_requested.emit(sid)
+
+    def _on_tree_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        tag = item.data(0, Qt.UserRole)
+        if not tag:
+            return
+        kind, val = tag
+        if kind == 'station':
+            self.station_selected.emit(val)
+        elif kind == 'seam':
+            self.seam_selected.emit(val)
+
+    def _on_tree_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        tag = item.data(0, Qt.UserRole)
+        if tag and tag[0] == 'seam':
+            self.preview_seam_requested.emit(tag[1])
+
+
+class RightInspectorPanel(QWidget):
+    """右侧重心仪表、实时扫描遥测、不可达诊断、双口径覆盖对比与单/多工件调参面板。"""
+
+    replan_submitted = Signal(object)  # ReplanRequest
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.plan: Optional[MissionPlan] = None
+        self.default_cfg: Optional[Dict[str, Any]] = None
+        self.wp_checkboxes: Dict[str, QCheckBox] = {}
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        self.tabs = QTabWidget()
+        lay.addWidget(self.tabs)
+
+        # ---- Tab 1: 重心稳定与诊断 ----
+        t_mon = QScrollArea()
+        t_mon.setWidgetResizable(True)
+        mon_w = QWidget()
+        ml = QVBoxLayout(mon_w)
+        ml.setSpacing(8)
+
+        com_box = QGroupBox('整机 3D 重心稳定性监控（84.6 kg 实机口径）')
+        cl = QVBoxLayout(com_box)
+        self.lbl_com_badge = QLabel('● STABLE（稳定）')
+        self.lbl_com_badge.setAlignment(Qt.AlignCenter)
+        self.lbl_com_badge.setStyleSheet('font-size:15px; font-weight:700; padding:6px; border-radius:6px; background:#14532d; color:#86efac;')
+        cl.addWidget(self.lbl_com_badge)
+
+        cf = QFormLayout()
+        self.lbl_stance = QLabel('—')
+        self.lbl_com_z = QLabel('—')
+        self.lbl_margin = QLabel('—')
+        self.lbl_tip = QLabel('—')
+        cf.addRow('当前站姿:', self.lbl_stance)
+        cf.addRow('质心高度 CoM_z:', self.lbl_com_z)
+        cf.addRow('支撑多边形裕度:', self.lbl_margin)
+        cf.addRow('抗倾覆稳定角:', self.lbl_tip)
+        cl.addLayout(cf)
+
+        self.pb_tip = QProgressBar()
+        self.pb_tip.setRange(0, 50)
+        self.pb_tip.setFormat('稳定角 %v° (门禁 19° / 警戒 21°)')
+        cl.addWidget(self.pb_tip)
+        ml.addWidget(com_box)
+
+        scan_box = QGroupBox('当前精配准扫描实时遥测（主基准: workpiece_frame）')
+        sf = QFormLayout(scan_box)
+        self.lbl_phase = QLabel('—')
+        self.lbl_task = QLabel('—')
+        self.lbl_fcl = QLabel('—')
+        self.lbl_sen_pose = QLabel('—')
+        self.lbl_sen_pose.setWordWrap(True)
+        self.lbl_joints = QLabel('—')
+        self.lbl_joints.setWordWrap(True)
+        self.lbl_weld_conc = QLabel('—')
+        self.lbl_weld_conc.setWordWrap(True)
+        sf.addRow('当前阶段:', self.lbl_phase)
+        sf.addRow('站位 / 任务:', self.lbl_task)
+        sf.addRow('最小 FCL 间隙:', self.lbl_fcl)
+        sf.addRow('相机位姿 (工件系):', self.lbl_sen_pose)
+        sf.addRow('Zu7 关节角 (度):', self.lbl_joints)
+        sf.addRow('焊接可达结论:', self.lbl_weld_conc)
+        ml.addWidget(scan_box)
+
+        diag_box = QGroupBox('选中焊缝可达性与不可达归因诊断')
+        df = QFormLayout(diag_box)
+        self.lbl_d_seam = QLabel('请在左侧或 3D 右键点击焊缝')
+        self.lbl_d_status = QLabel('—')
+        self.lbl_d_dual = QLabel('—')
+        self.lbl_d_len = QLabel('—')
+        self.lbl_d_reason = QLabel('—')
+        self.lbl_d_reason.setWordWrap(True)
+        df.addRow('焊缝 ID / 工艺序:', self.lbl_d_seam)
+        df.addRow('覆盖状态:', self.lbl_d_status)
+        df.addRow('双重可达判定:', self.lbl_d_dual)
+        df.addRow('已覆 / 外露 / 总长:', self.lbl_d_len)
+        df.addRow('不可达主因与明细:', self.lbl_d_reason)
+        ml.addWidget(diag_box)
+        ml.addStretch(1)
+        t_mon.setWidget(mon_w)
+        self.tabs.addTab(t_mon, '重心与诊断')
+
+        # ---- Tab 2: 双口径覆盖率与前后对比 ----
+        t_cov = QScrollArea()
+        t_cov.setWidgetResizable(True)
+        cov_w = QWidget()
+        vl = QVBoxLayout(cov_w)
+        vl.setSpacing(8)
+
+        cov_box = QGroupBox('双口径覆盖率总览')
+        cf2 = QFormLayout(cov_box)
+        self.lbl_cov_exp_len = QLabel('—')
+        self.lbl_cov_exp_seam = QLabel('—')
+        self.lbl_cov_all_len = QLabel('—')
+        self.lbl_cov_all_seam = QLabel('—')
+        self.lbl_totals = QLabel('—')
+        self.lbl_gates = QLabel('—')
+        self.lbl_gates.setWordWrap(True)
+        cf2.addRow('外露可接近 · 长度:', self.lbl_cov_exp_len)
+        cf2.addRow('外露可接近 · 整缝:', self.lbl_cov_exp_seam)
+        cf2.addRow('全量标注 · 长度:', self.lbl_cov_all_len)
+        cf2.addRow('全量标注 · 整缝:', self.lbl_cov_all_seam)
+        cf2.addRow('站位 / 任务 / 路程:', self.lbl_totals)
+        cf2.addRow('安全硬门禁:', self.lbl_gates)
+        vl.addWidget(cov_box)
+
+        r_box = QGroupBox('7 类不可达原因统计')
+        self.lbl_reasons = QLabel('—')
+        self.lbl_reasons.setWordWrap(True)
+        r_lay = QVBoxLayout(r_box)
+        r_lay.addWidget(self.lbl_reasons)
+        vl.addWidget(r_box)
+
+        cmp_box = QGroupBox('调参前后对比')
+        self.lbl_compare = QLabel('调整右侧参数并提交重算后，将在此显示与基准方案的差值对比。')
+        self.lbl_compare.setWordWrap(True)
+        cmp_l = QVBoxLayout(cmp_box)
+        cmp_l.addWidget(self.lbl_compare)
+        vl.addWidget(cmp_box)
+        vl.addStretch(1)
+        t_cov.setWidget(cov_w)
+        self.tabs.addTab(t_cov, '覆盖与对比')
+
+        # ---- Tab 3: 单/多工件与参数重算 ----
+        t_cfg = QScrollArea()
+        t_cfg.setWidgetResizable(True)
+        cfg_w = QWidget()
+        pl = QVBoxLayout(cfg_w)
+        pl.setSpacing(8)
+
+        wp_box = QGroupBox('参与本次仿真的工件（支持单工件或多工件）')
+        self.wp_chk_layout = QVBoxLayout(wp_box)
+        pl.addWidget(wp_box)
+
+        place_box = QGroupBox('工件离线摆放微调（随动压块自动联动）')
+        pf = QFormLayout(place_box)
+        self.cb_adj_wp = QComboBox()
+        self.sp_z_h = QDoubleSpinBox()
+        self.sp_z_h.setRange(0.20, 0.90)
+        self.sp_z_h.setSingleStep(0.05)
+        self.sp_z_h.setValue(0.45)
+        self.sp_z_h.setSuffix(' m')
+        self.sp_dx = QDoubleSpinBox()
+        self.sp_dx.setRange(-1.0, 1.0)
+        self.sp_dx.setSingleStep(0.05)
+        self.sp_dx.setSuffix(' m')
+        self.sp_dy = QDoubleSpinBox()
+        self.sp_dy.setRange(-1.0, 1.0)
+        self.sp_dy.setSingleStep(0.05)
+        self.sp_dy.setSuffix(' m')
+        pf.addRow('调节目标工件:', self.cb_adj_wp)
+        pf.addRow('工装台面高度 Z:', self.sp_z_h)
+        pf.addRow('X 平移增量 ΔX:', self.sp_dx)
+        pf.addRow('Y 平移增量 ΔY:', self.sp_dy)
+        pl.addWidget(place_box)
+
+        opt_box = QGroupBox('约束开关与精配准扫描参数')
+        of = QFormLayout(opt_box)
+        self.chk_fov_hard = QCheckBox('开启 IL-PF170 精配准视野硬约束（默认开）')
+        self.chk_fov_hard.setChecked(True)
+        self.cb_stances = QComboBox()
+        self.cb_stances.addItem('五档多站姿择优 (推荐)', ['stand', 'lean_fwd', 'crouch', 'crouch_lean', 'kneel'])
+        self.cb_stances.addItem('仅固定常规站立 (stand 对照)', ['stand'])
+        self.sp_step_mm = QDoubleSpinBox()
+        self.sp_step_mm.setRange(5.0, 50.0)
+        self.sp_step_mm.setSingleStep(5.0)
+        self.sp_step_mm.setValue(10.0)
+        self.sp_step_mm.setSuffix(' mm')
+        self.sp_standoff_mm = QDoubleSpinBox()
+        self.sp_standoff_mm.setRange(135.0, 240.0)
+        self.sp_standoff_mm.setSingleStep(5.0)
+        self.sp_standoff_mm.setValue(215.0)
+        self.sp_standoff_mm.setSuffix(' mm')
+        self.cb_quality = QComboBox()
+        self.cb_quality.addItem('快速对比档（约 20~40 s）', PlannerQuality.FAST_PREVIEW)
+        self.cb_quality.addItem('全精度交付档（约 2~5 min）', PlannerQuality.FULL_PRECISION)
+        of.addRow(self.chk_fov_hard)
+        of.addRow('机器狗站姿策略:', self.cb_stances)
+        of.addRow('等弧长扫描步距:', self.sp_step_mm)
+        of.addRow('精配准工作距:', self.sp_standoff_mm)
+        of.addRow('求解精度档位:', self.cb_quality)
+        pl.addWidget(opt_box)
+
+        self.btn_replan = QPushButton('提交后端异步重算并对比')
+        self.btn_replan.setObjectName('primaryBtn')
+        self.btn_replan.setMinimumHeight(36)
+        pl.addWidget(self.btn_replan)
+        pl.addStretch(1)
+        t_cfg.setWidget(cfg_w)
+        self.tabs.addTab(t_cfg, '参数重算')
+
+        # ---- Tab 4: 资产与场景（硬件/工件/环境 CAD 上传、替换与 6-DoF 实时调位） ----
+        self.workspace_panel = WorkspaceAssetsPanel()
+        self.tabs.addTab(self.workspace_panel, '资产与场景')
+
+        self.btn_replan.clicked.connect(self._on_replan_clicked)
+
+    def load_default_config(self, cfg: Dict[str, Any]) -> None:
+        self.default_cfg = cfg
+        # 重建工件勾选框（支持单选或多选）
+        while self.wp_chk_layout.count():
+            item = self.wp_chk_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.wp_checkboxes.clear()
+        self.cb_adj_wp.clear()
+
+        wps = cfg.get('scene', {}).get('workpieces', {})
+        default_order = set(cfg.get('scene', {}).get('workpiece_order', list(wps.keys())))
+        for wid, winfo in wps.items():
+            chk = QCheckBox(f"{wid} — {winfo.get('label', wid)}")
+            chk.setChecked(wid in default_order)
+            self.wp_chk_layout.addWidget(chk)
+            self.wp_checkboxes[wid] = chk
+            self.cb_adj_wp.addItem(wid, wid)
+
+    def load_plan(self, plan: MissionPlan) -> None:
+        self.plan = plan
+        m = plan.metadata
+        c = m.overall_coverage
+        t = m.mission_totals
+        v = m.verification
+
+        # 同步单/多工件勾选状态
+        for wid, chk in self.wp_checkboxes.items():
+            chk.setChecked(wid in m.active_workpieces)
+
+        self.lbl_cov_exp_len.setText(
+            f"<b>{c.exposed_accessible.len_pct}%</b> ({c.exposed_accessible.covered_len_m:.3f}/{c.exposed_accessible.total_len_m:.3f} m)"
+        )
+        self.lbl_cov_exp_seam.setText(
+            f"<b>{c.exposed_accessible.full_seam_pct}%</b> ({c.exposed_accessible.full_seams}/{c.exposed_accessible.total_seams} 条)"
+        )
+        self.lbl_cov_all_len.setText(
+            f"{c.all_annotated.len_pct}% ({c.all_annotated.covered_len_m:.3f}/{c.all_annotated.total_len_m:.3f} m)"
+        )
+        self.lbl_cov_all_seam.setText(
+            f"{c.all_annotated.full_seam_pct}% ({c.all_annotated.full_seams}/{c.all_annotated.total_seams} 条)"
+        )
+        self.lbl_totals.setText(
+            f"{t['weld_stations']} 站 / {t['scan_tasks']} 扫描段 / 转移 {t['total_transit_distance_m']} m"
+        )
+        self.lbl_gates.setText(
+            f"碰撞={v['fcl_collisions']}(最小 {v['global_min_fcl_mm']} mm) | "
+            f"越限={v['joint_limit_violations']} | 失稳={v['com_unstable_count']}(最小 {v['global_min_tip_angle_deg']}°) | "
+            f"FOV={v['scan_fov_valid_rate_pct']}%"
+        )
+
+        lines = []
+        for r in UNREACHABLE_REASON_ORDER:
+            st = m.overall_unreachable_breakdown[r]
+            lines.append(f"• {st.label_zh}: {st.seams} 缝 / {st.len_m:.3f} m / {st.pts} 点")
+        self.lbl_reasons.setText('\n'.join(lines))
+
+    def update_live_frame(self, frame: FrameState, kin_res: Dict[str, Any]) -> None:
+        com = kin_res['com']
+        st = com['status']
+        styles = {
+            'STABLE': ('● STABLE（重心稳定）', 'background:#14532d; color:#86efac;'),
+            'WARN': ('▲ WARN（接近警戒线）', 'background:#78350f; color:#fde68a;'),
+            'UNSTABLE': ('✖ UNSTABLE（重心失稳）', 'background:#7f1d1d; color:#fca5a5;'),
+        }
+        txt, css = styles.get(st, styles['STABLE'])
+        self.lbl_com_badge.setText(txt)
+        self.lbl_com_badge.setStyleSheet(f'font-size:15px; font-weight:700; padding:6px; border-radius:6px; {css}')
+
+        self.lbl_stance.setText(frame.stance)
+        self.lbl_com_z.setText(f"{com['com_z_m']:.3f} m")
+        self.lbl_margin.setText(f"{com['d_margin_m'] * 1000.0:.1f} mm")
+        self.lbl_tip.setText(f"{com['tip_angle_deg']:.2f}°")
+        self.pb_tip.setValue(int(max(0, min(50, round(com['tip_angle_deg'])))))
+
+        self.lbl_phase.setText(frame.phase_zh)
+        t_str = f'{frame.station_id} / {frame.task_id} (工艺#{frame.weld_order})' if frame.task_id else frame.station_id
+        self.lbl_task.setText(t_str)
+        self.lbl_fcl.setText(f'{frame.fcl_clearance_mm:.2f} mm' if frame.fcl_clearance_mm < 90 else '安全（行进收臂）')
+
+        if frame.sensor_pose_wp:
+            xyz = frame.sensor_pose_wp['xyz_m']
+            rpy = [round(v * 57.2958, 1) for v in frame.sensor_pose_wp['rpy_rad']]
+            self.lbl_sen_pose.setText(f'xyz=[{xyz[0]:.3f}, {xyz[1]:.3f}, {xyz[2]:.3f}] m\nrpy={rpy}°')
+        else:
+            self.lbl_sen_pose.setText('—')
+
+        q_deg = [round(float(v) * 57.2958, 1) for v in frame.q_arm]
+        self.lbl_joints.setText(str(q_deg))
+
+        if frame.weld_reach_summary:
+            wr = frame.weld_reach_summary
+            self.lbl_weld_conc.setText(
+                f"焊接可达✓ (FCL≥{wr['min_fcl_clearance_mm']}mm, 稳定角≥{wr['min_tip_angle_deg']}°, "
+                f"roll={wr['roll_deg']}°, wa={wr['work_angle_deg']}°)"
+            )
+        else:
+            self.lbl_weld_conc.setText('—')
+
+    def show_seam_diagnostic(self, aud: SeamReachabilityAudit) -> None:
+        self.lbl_d_seam.setText(f'{aud.seam_id}  (工艺序 #{aud.weld_order})')
+        st_zh = {'covered': '完全覆盖', 'partially_covered': '部分覆盖', 'unreachable': '不可达'}[aud.status.value]
+        self.lbl_d_status.setText(f"{st_zh}  |  站位: {', '.join(aud.assigned_station_ids) or '无'}")
+        self.lbl_d_dual.setText(f"焊接可达: {'是' if aud.weld_reachable else '否'}   |   扫描可达: {'是' if aud.scan_reachable else '否'}")
+        self.lbl_d_len.setText(f"{aud.covered_len_m:.3f} / {aud.exposed_len_m:.3f} / {aud.total_len_m:.3f} m ({aud.covered_pts}/{aud.exposed_pts}/{aud.total_pts}点)")
+        detail_parts = [f'{aud.primary_unreachable_reason_zh} ({aud.primary_unreachable_reason.value})']
+        if aud.reason_counts_pts:
+            detail_parts.append('点数分布: ' + ', '.join(f'{k}={v}' for k, v in aud.reason_counts_pts.items()))
+        self.lbl_d_reason.setText('\n'.join(detail_parts))
+
+    def show_comparison(self, cmp: PlanComparisonResponse) -> None:
+        def _fmt(v: float, unit: str = '') -> str:
+            sign = '+' if v > 0 else ''
+            return f'{sign}{v}{unit}'
+
+        lines = [
+            f"基准: {cmp.base_plan_id} ({','.join(cmp.base_workpieces)})",
+            f"目标: {cmp.target_plan_id} ({','.join(cmp.target_workpieces)})",
+            f"• 焊接站位变化: {_fmt(cmp.delta_stations, ' 站')} | 扫描段: {_fmt(cmp.delta_scan_tasks)}",
+            f"• 外露长度覆盖: {_fmt(cmp.delta_exposed_len_pct, '%')} (现 {cmp.target_summary['exposed_len_pct']}%)",
+            f"• 外露整缝覆盖: {_fmt(cmp.delta_exposed_full_seam_pct, '%')}",
+            f"• 全量长度覆盖: {_fmt(cmp.delta_all_len_pct, '%')} (现 {cmp.target_summary['all_len_pct']}%)",
+            f"• 转移路程变化: {_fmt(cmp.delta_transit_distance_m, ' m')}",
+        ]
+        self.lbl_compare.setText('\n'.join(lines))
+        self.tabs.setCurrentIndex(1)
+
+    def _on_replan_clicked(self) -> None:
+        selected_wps = [wid for wid, chk in self.wp_checkboxes.items() if chk.isChecked()]
+        if not selected_wps:
+            selected_wps = list(self.wp_checkboxes.keys())[:1]
+
+        adj_wid = self.cb_adj_wp.currentData()
+        overrides = {}
+        if adj_wid and self.default_cfg:
+            base_xyz = list(self.default_cfg['scene']['workpieces'][adj_wid]['T_map_workpiece']['xyz_m'])
+            new_xyz = [
+                base_xyz[0] + float(self.sp_dx.value()),
+                base_xyz[1] + float(self.sp_dy.value()),
+                float(self.sp_z_h.value()),
+            ]
+            overrides[adj_wid] = WorkpiecePlacementOverride(workpiece_id=adj_wid, xyz_m=new_xyz)
+
+        req = ReplanRequest(
+            active_workpieces=selected_wps,
+            workpiece_overrides=overrides,
+            fov_hard_constraint=self.chk_fov_hard.isChecked(),
+            enabled_stances=list(self.cb_stances.currentData()),
+            scan_step_m=round(float(self.sp_step_mm.value()) / 1000.0, 4),
+            scan_standoff_m=round(float(self.sp_standoff_mm.value()) / 1000.0, 4),
+            quality=self.cb_quality.currentData(),
+            base_plan_id=self.plan.metadata.plan_id if self.plan else None,
+            note=f"UI 调参重算 ({','.join(selected_wps)})",
+        )
+        self.replan_submitted.emit(req)

@@ -1,0 +1,27 @@
+# ==============================================================================
+# 文件：deploy/environment_client_win.yml
+# 用途：Windows / Linux 本地 GPU 3D Qt 客户端 Conda 环境定义
+# 说明：通过 conda-forge 清华源安装 PySide6 + VTK，再装轻量 PyVista/FastAPI 依赖，
+#       既可远程连接服务器，也支持「一键本地后端直连模式」无网离线演示。
+# ==============================================================================
+name: weld_planner_client
+channels:
+  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pyside6>=6.7
+  - vtk>=9.3
+  - scipy>=1.11
+  - pip
+  - pip:
+      - "pyvista>=0.44"
+      - "pyvistaqt>=0.11"
+      - "httpx>=0.27"
+      - "pydantic>=2.7"
+      - "PyYAML>=6.0"
+      - "fastapi>=0.111"
+      - "uvicorn>=0.30"
+      - "websockets>=12.0"
+      - "trimesh>=4.0"
+      - "pytest>=8.0"

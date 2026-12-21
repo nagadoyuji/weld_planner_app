@@ -1,0 +1,135 @@
+# ==============================================================================
+# 文件：configs/process_and_scan.yaml
+# 版本：0.1.0-draft
+# 用途：精配准扫描规划参数、双重可达性焊接工艺默认参数、分段参数与按 seam_id 覆写槽位
+#
+# 业务边界说明：
+#   - 精配准扫描（precision_scan）：本软件核心输出，规划站内无碰撞扫描关键点位与等弧长扫描轨迹；
+#   - 焊接工艺（welding_process）：用于判定「焊接可达性」与焊缝分段合法性，对外仅导出
+#     weld_reachability 判定结论与裕度指标，不对外输出实机焊接执行轨迹。
+# ==============================================================================
+
+config_version: "0.1.0-draft"
+
+# ------------------------------------------------------------------------------
+# 1. 到站精配准扫描参数（IL-PF170 线激光连续扫描为主，预留离散拍照模式）
+# ------------------------------------------------------------------------------
+precision_scan:
+  # 扫描模式："line_continuous"（主模式，整段等弧长连续扫缝）| "keyframe_snapshots"（预留）
+  scan_mode: "line_continuous"
+  # 连续扫描轨迹等弧长采样步距（m，默认 10 mm，可配置）
+  scan_step_m: 0.010
+  # 精配准扫描工作距（m，传感器发射窗沿光轴至焊缝目标点距离）：
+  # IL-PF170 有效景深 0.127~0.253 m（标称 0.170 m）；默认取 0.215 m（仍留 38 mm 远端景深余量），
+  # 使紫铜喷嘴在扫描期间自动抬离工件约 53 mm 避开拐角横筋与粗配准误差，可在配置与 Qt UI 实时调节。
+  scan_standoff_m: 0.215
+  scan_standoff_range_m: [0.135, 0.240]
+  # 扫缝首尾沿切向延长过冲距离（m，确保焊缝起止端点完整落入激光扫描带）
+  scan_overrun_m: 0.010
+  # 扫描名义线速度（m/s，用于演示回放节拍与预估扫描耗时）
+  scan_speed_m_s: 0.045
+  # ready_pose（准备位）与 retreat_pose（撤回/归位）相对起止点沿进枪法向的抬升偏置（m）
+  ready_offset_m: 0.080
+  retreat_offset_m: 0.080
+  # 扫描轨迹关节空间连续性门禁（单步最大关节跳变与中点 FCL 加密阈值，rad）
+  max_joint_step_rad: 0.35
+  midpoint_fcl_step_rad: 0.16
+
+  # 【硬约束开关】默认开启：精配准扫描全程 IL-PF170 激光扇面必须无工件/工装/压块遮挡；
+  # 若关闭（false），视野受遮挡降级为软警告以便在 UI 对比覆盖率影响。
+  fov_hard_constraint: true
+  fov_max_blocked_rays: 0
+  fov_sample_rays: 3              # 激光扇面抽样射线数（-fov_half, 0, +fov_half）
+  fov_check_clamps: true
+
+  # 离散关键帧拍照模式预留参数（当 scan_mode == "keyframe_snapshots" 时生效）
+  keyframe_snapshots_reserved:
+    min_frames_per_seam: 2
+    max_spacing_m: 0.080
+    dwell_sec_per_frame: 0.50
+
+# ------------------------------------------------------------------------------
+# 2. 双重可达性焊接工艺默认参数与自动分段策略（支持按 seam_id 覆写）
+# ------------------------------------------------------------------------------
+welding_process:
+  defaults:
+    enabled: true                         # 是否纳入规划
+    priority: 100                         # 焊序优先级（数值越小越靠前执行）
+    # 绕焊枪 Z 轴候选滚转角（度；0° 表示 IL-PF170 沿焊缝切向正前视）
+    roll_deg_candidates: [0.0, 15.0, -15.0, 45.0, -45.0, 90.0, -90.0, 180.0, 165.0, -165.0]
+    roll_angle_range_deg: null            # null 表示不限制；可锁如 [-20.0, 20.0] 强制前视
+    # 工作倾角候选与允许窗口（度，绕焊缝切向偏转）
+    work_angle_deg_candidates: [0.0, 12.0, -12.0]
+    work_angle_range_deg: [-25.0, 25.0]
+    # 行走倾角（推/拉焊角，度，绕枪侧 Y 轴偏转；MVP 默认 0°，预留工艺窗口）
+    travel_angle_deg: 0.0
+    travel_angle_range_deg: [-15.0, 15.0]
+    # 干伸长名义值与允许范围（m）
+    wire_stickout_m: 0.010
+    wire_stickout_range_m: [0.008, 0.015]
+    # 起弧与收弧工艺预留字段（供后续与焊控团队联调扩展）
+    arc_start_offset_m: 0.000
+    arc_start_mode: "direct"              # 可选：direct / retract / scratch
+    # 自动分段与多站接续参数（可配置）
+    min_segment_length_m: 0.015           # 最小有效焊段长度（m）
+    min_split_segment_length_m: 0.025     # 跨站拆分产生子段的最小有效长度（m）
+    allow_short_full_seam: true           # 完整自然短缝本身短于阈值时是否允许保留
+    overlap_length_m: 0.015               # 跨站接续时的起/收弧搭接量（m，覆盖率长度统计自动去重）
+    # 焊接可达性连续性门禁（rad）
+    max_joint_step_rad: 0.45
+    midpoint_fcl_step_rad: 0.20
+
+  # ----------------------------------------------------------------------------
+  # 焊缝焊接先后顺序编排（后续工艺防变形 / 定位焊优先的核心入口）
+  #   - seam_order：显式指定焊缝执行先后列表（排在越前面优先级越高，例如 ["wp1_p0b_seam_03", ...]）；
+  #     未出现在此列表中的焊缝按 seam_overrides.priority 与默认次序排在其后。
+  #   - enforce_strict_seam_order：
+  #       * false（默认，效率兼顾工艺）：每站内部严格按焊缝顺序执行，站位间按所覆盖的最优先焊缝排序；
+  #       * true（严格工艺顺序模式）：若高优先级焊缝与低优先级焊缝落于不同站位，严格先完成
+  #         高优先级批次，必要时拆站回访以避免逆序施焊。
+  # ----------------------------------------------------------------------------
+  seam_order: []
+  enforce_strict_seam_order: false
+
+  # 按 seam_id 覆写的工艺参数槽位（MVP 默认留空；可直接取消注释生效）
+  # seam_overrides:
+  #   wp1_p0b_seam_01:
+  #     priority: 10
+  #     work_angle_range_deg: [-15.0, 15.0]
+  #     travel_angle_deg: 8.0
+  #     wire_stickout_range_m: [0.009, 0.013]
+  #     arc_start_offset_m: 0.005
+  #     arc_start_mode: "retract"
+  #     scan_mode: "line_continuous"
+  seam_overrides: {}
+
+# ------------------------------------------------------------------------------
+# 3. 离线选站求解器档位配置（全精度 vs UI 快速对比）
+# ------------------------------------------------------------------------------
+planner:
+  # 全精度基线档（按五档站姿精确分档退距，兼顾低姿探入悬挑边与高姿安全退距）
+  full_precision:
+    candidate_spacing_m: 0.32             # 沿工件四边均匀采样间距（m）
+    stance_dists_m:
+      kneel:       [0.34, 0.44, 0.58, 0.74]
+      crouch_lean: [0.48, 0.62, 0.78]
+      crouch:      [0.48, 0.62, 0.78]
+      lean_fwd:    [0.52, 0.66, 0.82]
+      stand:       [0.52, 0.66, 0.82]
+    candidate_dedup_xy_m: 0.07
+    candidate_dedup_yaw_rad: 0.18
+    workers: 6                            # 多进程并行核数（兼顾速度与内存占用，自动裁剪至 CPU 逻辑核数）
+    astar_resolution_m: 0.10              # 2D 避障 A* 栅格分辨率（m）
+  # 快速对比档（用于 Qt 客户端现场调参重算快速评估覆盖率趋势，保留全 5 档站姿与 100% 精确门禁）
+  fast_preview:
+    candidate_spacing_m: 0.55
+    stance_dists_m:
+      kneel:       [0.38, 0.56]
+      crouch_lean: [0.54]
+      crouch:      [0.54]
+      lean_fwd:    [0.58]
+      stand:       [0.58]
+    candidate_dedup_xy_m: 0.11
+    candidate_dedup_yaw_rad: 0.22
+    workers: 4
+    astar_resolution_m: 0.12

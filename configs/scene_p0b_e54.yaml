@@ -1,0 +1,76 @@
+# ==============================================================================
+# 文件：configs/scene_p0b_e54.yaml
+# 版本：0.1.0-draft
+# 用途：双真实电池托盘（WP1 P0B + WP2 E54）离线摆放位姿、工装台与静态障碍配置
+#
+# 坐标系约定：
+#   - map：离线仿真全局参考系（Z 轴竖直向上，地面 z = 0）；
+#   - workpiece_frame（各工件局部系）：所有对外导出站位、扫描点位与扫描轨迹的主基准坐标系；
+#   - T_map_workpiece：工件系在 map 系下的离线摆放变换（在 Qt UI 调高/平移工件时仅修改此处，
+#     附着在工装上的定位压块 clamps_in_workpiece_frame 会自动随工件同步移动）。
+# ==============================================================================
+
+config_version: "0.1.0-draft"
+scene_id: "p0b_e54_dual_tray"
+scene_name: "WP1 (P0B) + WP2 (E54) 双真实铝电池托盘"
+
+# 纯红焊缝提取几何数据（与工艺配置严格解耦，通过 seam_id 关联）
+seams_file: "assets/seams/real_seams.json"
+
+# 机器狗全局任务初始出发位姿（map 系，[x_m, y_m, yaw_rad]）
+start_pose_map_xyyaw: [-1.85, 0.0, 0.0]
+
+# 参与本次仿真的工件列表及作业顺序（支持单工件如 ["wp1_p0b"] 或多工件如 ["wp1_p0b", "wp2_e54"]）
+workpiece_order: ["wp1_p0b", "wp2_e54"]
+
+workpieces:
+  wp1_p0b:
+    label: "WP1 · P0B 铝电池托盘"
+    frame_id: "wp1_p0b"
+    body_mesh: "assets/meshes/workpieces/wp1_p0b_body.stl"
+    welds_mesh: "assets/meshes/workpieces/wp1_p0b_welds.stl"
+    # 离线摆放变换 T_map_workpiece（欧拉角采用固定轴 XYZ / 内旋 ZYX，单位：度）
+    T_map_workpiece:
+      xyz_m: [0.0, 0.0, 0.45]
+      rpy_deg: [0.0, 0.0, 0.0]
+    # 工件自身包围盒（workpiece_frame，m）
+    bbox_min_m: [-0.7449, -0.6120, 0.0000]
+    bbox_max_m: [0.7449, 0.6120, 0.1141]
+    # 下方内缩支撑工装台平面尺寸 [长X, 宽Y]（高度自动取 T_map_workpiece.xyz_m[2]）
+    stand_footprint_xy_m: [1.15, 0.88]
+    # 附着于工件工装的定位压块（定义在 workpiece_frame，随工件调姿自动同步移动）
+    clamps_in_workpiece_frame:
+      - name: "wp1_clamp_sw"
+        center_xyz_m: [-0.71, -0.58, 0.135]
+        size_xyz_m: [0.06, 0.06, 0.045]
+      - name: "wp1_clamp_ne"
+        center_xyz_m: [0.71, 0.58, 0.135]
+        size_xyz_m: [0.06, 0.06, 0.045]
+
+  wp2_e54:
+    label: "WP2 · E54 铝电池托盘"
+    frame_id: "wp2_e54"
+    body_mesh: "assets/meshes/workpieces/wp2_e54_body.stl"
+    welds_mesh: "assets/meshes/workpieces/wp2_e54_welds.stl"
+    T_map_workpiece:
+      xyz_m: [3.80, 0.0, 0.45]
+      rpy_deg: [0.0, 0.0, 0.0]
+    bbox_min_m: [-1.0745, -0.7819, 0.0000]
+    bbox_max_m: [1.0745, 0.7819, 0.1932]
+    stand_footprint_xy_m: [1.76, 1.24]
+    clamps_in_workpiece_frame:
+      - name: "wp2_clamp_sw"
+        center_xyz_m: [-1.04, -0.75, 0.210]
+        size_xyz_m: [0.07, 0.07, 0.050]
+      - name: "wp2_clamp_ne"
+        center_xyz_m: [1.04, 0.75, 0.210]
+        size_xyz_m: [0.07, 0.07, 0.050]
+
+# 车间级固定静态障碍物预留槽位（map 坐标系，例如立柱/围栏/配电柜，MVP 默认留空）
+# 示例：
+# environment_obstacles_map:
+#   - name: "pillar_north"
+#     shape: "box"
+#     center_xyz_m: [1.90, 2.20, 1.00]
+#     size_xyz_m: [0.40, 0.40, 2.00]
+environment_obstacles_map: []

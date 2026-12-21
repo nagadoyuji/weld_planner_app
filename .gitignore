@@ -1,0 +1,90 @@
+# ==============================================================================
+# weld_planner_app Git 忽略规则
+# 原则：严禁提交任何真实私有 CAD / 网格 / URDF / 焊缝资产、运行期缓存、虚拟环境及密钥凭据
+# ==============================================================================
+
+# 1. 真实私有资产与动态上传/自动生成的 CAD 资产（本仓库仅存代码与通用配置模板）
+assets/meshes/
+assets/urdf/
+assets/seams/
+assets/uploads/
+assets/generated_demo/
+configs/default_mission_plan*.json
+configs/workspace_scene_override.json
+
+# 按扩展名兜底拦截所有 CAD / 网格 / URDF / 点云 / 录屏视频（防止误提交到任意目录）
+*.stl
+*.STL
+*.obj
+*.OBJ
+*.ply
+*.PLY
+*.glb
+*.gltf
+*.dae
+*.urdf
+*.URDF
+*.stp
+*.step
+*.STP
+*.STEP
+*.igs
+*.iges
+*.sldasm
+*.SLDASM
+*.sldprt
+*.SLDPRT
+*.bag
+*.mcap
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# 2. Python 编译与测试缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# 3. 本地虚拟环境与 Conda 环境
+.venv/
+.venv_*/
+venv/
+env/
+
+# 4. IDE 与操作系统临时文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# 5. 运行期临时导出、客户端资产缓存与后端日志
+exports/
+logs/
+tmp/
+.asset_cache/
+*.log
+*.pid
+
+# 6. 个人评审参考草案（仅保留在本地，不纳入 Git 交付）
+docs/draft_specs/
+
+# 7. 安全红线：严禁提交任何环境变量文件、私钥或口令配置
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+secrets.*
