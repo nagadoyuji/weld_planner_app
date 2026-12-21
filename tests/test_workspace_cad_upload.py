@@ -72,6 +72,9 @@ def test_fresh_clone_zero_real_assets_synthetic_demo_mode():
         assert len(ws['workpieces']) == 1
         assert ws['workpieces'][0]['workpiece_id'] == 'demo_tray'
         assert ws['workpieces'][0]['seam_count'] == 4
+        assert ws['workpieces'][0]['enable_workstand'] is False
+        assert ws['workpieces'][0]['clamps'] == []
+        assert len(ws['workpieces'][0]['seams_preview_wp']) == 4
 
         man = client.get('/api/v1/assets/manifest').json()
         assert man['total_files'] >= 20
@@ -187,10 +190,17 @@ def test_upload_replace_reposition_workpiece_hardware_and_env_cad_with_physics()
         assert hm['arm_real_total_mass_kg'] == 25.0
         assert jm.base_cfg['_arm_mass_audit']['real_total_mass_kg'] == 25.0
 
-        # 6. 参数化障碍盒新增、删除与工作区重置
+        # 6. 参数化障碍盒新增、长宽高尺寸实时更新、删除与工作区重置
         r_box = client.post('/api/v1/workspace/environment/box', json={'name': '临时护栏', 'center_xyz_m': [3.0, -2.0, 0.5], 'size_xyz_m': [0.2, 1.5, 1.0]})
         assert r_box.status_code == 200
         new_oid = r_box.json()['environment_obstacles'][-1]['obstacle_id']
+        r_box_rsz = client.put(
+            f'/api/v1/workspace/environment/{new_oid}/transform',
+            json={'xyz_m': [3.2, -1.8, 0.6], 'size_xyz_m': [1.2, 0.35, 1.4], 'rpy_deg': [0.0, 0.0, 20.0]},
+        )
+        assert r_box_rsz.status_code == 200
+        box_entry = next(e for e in r_box_rsz.json()['environment_obstacles'] if e['obstacle_id'] == new_oid)
+        assert box_entry['size_xyz_m'] == [1.2, 0.35, 1.4]
         assert client.delete(f'/api/v1/workspace/environment/{new_oid}').status_code == 200
         assert client.delete('/api/v1/workspace/workpieces/wp_custom').status_code == 200
         r_rst = client.post('/api/v1/workspace/reset')

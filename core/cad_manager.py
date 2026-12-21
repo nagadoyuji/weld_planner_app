@@ -556,7 +556,8 @@ def ensure_runtime_assets(cfg: Dict[str, Any], app_root: str) -> str:
                 'T_map_workpiece': {'xyz_m': [1.0, 0.0, 0.45], 'rpy_deg': [0.0, 0.0, 0.0]},
                 'bbox_min_m': [-0.50, -0.34, 0.0],
                 'bbox_max_m': [0.50, 0.34, 0.12],
-                'stand_footprint_xy_m': [0.68, 0.46],
+                'enable_workstand': False,
+                'stand_footprint_xy_m': [0.0, 0.0],
                 'clamps_in_workpiece_frame': [],
             }
         }

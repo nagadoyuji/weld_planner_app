@@ -105,14 +105,20 @@ def rebuild_scene_derived(cfg: Dict[str, Any], app_root: Optional[str] = None) -
         cmin_m, cmax_m = _compute_transformed_aabb(bmin, bmax, T_map_wp, scale=scale)
         wp_box = (float(cmin_m[0]), float(cmax_m[0]), float(cmin_m[1]), float(cmax_m[1]))
 
-        # 内缩工装支撑台高度自动贴合工件底面高度（考虑局部 bbox z_min 与 scale）
-        stand_xy = [float(v) * scale for v in wp_cfg.get('stand_footprint_xy_m', [0.6, 0.5])]
+        # 可选内缩工装支撑台（默认关闭；如需工作台可在配置启用或作为环境障碍自由添加）
         wp_bottom_z = max(0.05, float(cmin_m[2]))
-        stand_h = max(0.05, wp_bottom_z)
-        stand_box = (
-            float(xyz[0] - 0.5 * stand_xy[0]), float(xyz[0] + 0.5 * stand_xy[0]),
-            float(xyz[1] - 0.5 * stand_xy[1]), float(xyz[1] + 0.5 * stand_xy[1]),
-        )
+        enable_stand = bool(wp_cfg.get('enable_workstand', False))
+        stand_xy = [float(v) * scale for v in wp_cfg.get('stand_footprint_xy_m', [0.0, 0.0])]
+        if enable_stand and stand_xy[0] > 1e-3 and stand_xy[1] > 1e-3:
+            stand_h = max(0.05, wp_bottom_z)
+            stand_box = (
+                float(xyz[0] - 0.5 * stand_xy[0]), float(xyz[0] + 0.5 * stand_xy[0]),
+                float(xyz[1] - 0.5 * stand_xy[1]), float(xyz[1] + 0.5 * stand_xy[1]),
+            )
+            stand_size_xyz = [stand_xy[0], stand_xy[1], stand_h]
+        else:
+            stand_box = None
+            stand_size_xyz = [0.0, 0.0, 0.0]
 
         # 将定义在 workpiece_frame 的压块同步缩放并变换至 map 系（随工件调姿自动联动）
         clamps_derived = []
@@ -149,8 +155,9 @@ def rebuild_scene_derived(cfg: Dict[str, Any], app_root: Optional[str] = None) -
             'bbox_min_wp_m': [float(v * scale) for v in bmin],
             'bbox_max_wp_m': [float(v * scale) for v in bmax],
             'wp_box': wp_box,
+            'enable_workstand': enable_stand,
             'stand_box': stand_box,
-            'stand_size_xyz_m': [stand_xy[0], stand_xy[1], stand_h],
+            'stand_size_xyz_m': stand_size_xyz,
             'wp_z': wp_bottom_z,
             'clamps': clamps_derived,
         }

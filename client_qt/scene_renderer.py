@@ -38,6 +38,43 @@ def _pose_scale_matrix(xyz_m: Sequence[float], rpy_deg: Sequence[float], scale: 
     return T
 
 
+def _pose_box_matrix(xyz_m: Sequence[float], rpy_deg: Sequence[float], size_xyz_m: Sequence[float]) -> np.ndarray:
+    """构造单位立方体 [-0.5, 0.5]^3 的 6-DoF 位姿与长宽高 [Lx, Ly, Lz] 复合变换矩阵。"""
+    T = xyzrpy_to_T(xyz_m, [math.radians(float(v)) for v in rpy_deg])
+    S = np.diag([max(0.01, float(size_xyz_m[0])), max(0.01, float(size_xyz_m[1])), max(0.01, float(size_xyz_m[2])), 1.0])
+    return T @ S
+
+
+def _prepare_crisp_cad_mesh(mesh_path: str, feature_angle: float = 28.0) -> Tuple[pv.PolyData, Optional[pv.PolyData]]:
+    """按 CAD「带边线上色」标准预处理网格：锐边法向拆分消除 90° 拐角发糊暗斑，并提取清晰特征轮廓线。"""
+    raw = pv.read(mesh_path)
+    try:
+        shaded = raw.compute_normals(
+            cell_normals=True,
+            point_normals=True,
+            split_vertices=True,
+            feature_angle=float(feature_angle),
+            auto_orient_normals=False,
+            inplace=False,
+        )
+    except Exception:
+        shaded = raw
+    edges = None
+    try:
+        fe = raw.extract_feature_edges(
+            boundary_edges=True,
+            feature_edges=True,
+            manifold_edges=False,
+            non_manifold_edges=False,
+            feature_angle=float(feature_angle),
+        )
+        if fe is not None and fe.n_cells > 0:
+            edges = fe
+    except Exception:
+        edges = None
+    return shaded, edges
+
+
 def _np4_to_vtk_mat(T: np.ndarray):
     """将 4x4 numpy 矩阵转换为 PyVista / VTK 可直接赋值的 4x4 矩阵。"""
     return np.asarray(T, dtype=np.float64)
@@ -91,10 +128,14 @@ class WeldSceneWidget(QWidget):
         self.sensor_actor: Any = None
         self._custom_hw_mats: Dict[str, np.ndarray] = {}
 
-        # 可实时 6-DoF 调位预览的工件与环境障碍 Actor 字典
+        # 可实时 6-DoF 调位预览的工件（含本体、轮廓线、焊缝与可选压块刚体组）与环境障碍 Actor 字典
         self.workpiece_actors: Dict[str, Any] = {}
+        self.workpiece_group_actors: Dict[str, List[Any]] = {}
+        self._wp_cur_matrix: Dict[str, np.ndarray] = {}
         self.env_actors: Dict[str, Any] = {}
+        self.env_group_actors: Dict[str, List[Any]] = {}
         self._env_kind_by_id: Dict[str, str] = {}
+        self._env_size_by_id: Dict[str, List[float]] = {}
 
         # 动态图元缓存（就地更新 points 与颜色，不反复创建销毁）
         self.laser_fan_mesh: Optional[pv.PolyData] = None
@@ -112,9 +153,11 @@ class WeldSceneWidget(QWidget):
         self.com_margin_mesh: Optional[pv.PolyData] = None
         self.com_margin_actor: Any = None
 
-        # 静态场景与焊缝拾取索引
+        # 静态场景与焊缝拾取索引（同时保存 workpiece_frame 局部点列以便随工件 6-DoF 同步移动）
         self._seam_centers: Dict[str, np.ndarray] = {}
         self._seam_pts_map: Dict[str, np.ndarray] = {}
+        self._seam_pts_wp: Dict[str, np.ndarray] = {}
+        self._seam_wid: Dict[str, str] = {}
         self._selected_seam_id: Optional[str] = None
         self._robot_loaded = False
 
@@ -182,77 +225,140 @@ class WeldSceneWidget(QWidget):
         sensor_merged = pv.merge([sbox, sbrk])
         return torch_merged, sensor_merged
 
+    def _setup_cad_lighting(self) -> None:
+        """配置三点 CAD 工作室光照与抗锯齿，令钣金/铝托盘筋板、槽口与折边层次分明。"""
+        try:
+            self.plotter.remove_all_lights()
+            # 主光（暖白，来自前上方，突出顶面与侧壁明暗层次）
+            key = pv.Light(position=(4.0, -5.0, 7.0), focal_point=(1.8, 0.0, 0.4), color='#ffffff', intensity=0.85)
+            # 补光（冷白，来自后侧上方，照亮背阴凹槽避免一团黑）
+            fill = pv.Light(position=(-3.0, 5.5, 5.0), focal_point=(1.8, 0.0, 0.4), color='#dbeafe', intensity=0.55)
+            # 轮廓顶光（从正上方斜照，增强内部焊缝沟槽深度对比）
+            rim = pv.Light(position=(2.0, 1.5, 9.0), focal_point=(1.8, 0.0, 0.4), color='#f8fafc', intensity=0.40)
+            self.plotter.add_light(key)
+            self.plotter.add_light(fill)
+            self.plotter.add_light(rim)
+        except Exception:
+            pass
+        try:
+            self.plotter.enable_anti_aliasing('fxaa')
+        except Exception:
+            pass
+
     def load_scene(self, assets_root: str, plan: MissionPlan, anim_builder: MissionAnimationBuilder) -> None:
-        """重建整个 3D 场景（地面、单/多工件、工装压块、站位、路线、焊缝、机器人与质心图元）。"""
+        """重建整个 3D 场景（地面、高清锐边工件+同步焊缝组、障碍、站位、路线、机器人与质心图元）。"""
         self.assets_root = assets_root
         self.plan = plan
         self.anim_builder = anim_builder
         self._selected_seam_id = None
         self._seam_centers.clear()
         self._seam_pts_map.clear()
+        self._seam_pts_wp.clear()
+        self._seam_wid.clear()
 
         self.plotter.clear()
         self.plotter.set_background('#0d1424', top='#18253e')
+        self._setup_cad_lighting()
         self.plotter.add_axes(color='#cbd5e1')
 
         # 1. 车间地面与网格线（z = 0）
         floor = pv.Plane(center=(1.5, 0.0, -0.002), direction=(0, 0, 1), i_size=12.0, j_size=8.0, i_resolution=24, j_resolution=16)
         self.plotter.add_mesh(floor, color='#162033', show_edges=True, edge_color='#24334d', opacity=0.95)
 
-        # 2. 工件 STL（保持局部原点加载并通过 user_matrix 变换，支持 60 FPS 实时 6-DoF 调位预览）
+        # 2. 工件高清 CAD（锐边法向拆分 + 特征轮廓线）及可选工作台/压块
+        # 所有附属图元均在 workpiece_frame 局部系构建并绑定同一 user_matrix，确保 6-DoF 调位时整体刚性联动
         self.workpiece_actors.clear()
+        self.workpiece_group_actors.clear()
+        self._wp_cur_matrix.clear()
+        cfg_wps = anim_builder.cfg.get('scene', {}).get('workpieces', {})
+
         for wid, wsum in plan.workpieces.items():
+            M_wp = _pose_scale_matrix(
+                wsum.T_map_workpiece.xyz_m, wsum.T_map_workpiece.rpy_deg, scale=float(getattr(wsum, 'scale', 1.0)),
+            )
+            self._wp_cur_matrix[wid] = M_wp
+            grp: List[Any] = []
+
             body_p = os.path.normpath(os.path.join(assets_root, wsum.body_mesh))
             if os.path.isfile(body_p):
-                wp_mesh = pv.read(body_p)
-                act = self.plotter.add_mesh(wp_mesh, color='#94a3b8', metallic=0.35, roughness=0.45, smooth_shading=True)
-                act.user_matrix = _pose_scale_matrix(
-                    wsum.T_map_workpiece.xyz_m, wsum.T_map_workpiece.rpy_deg, scale=float(getattr(wsum, 'scale', 1.0)),
+                wp_shaded, wp_edges = _prepare_crisp_cad_mesh(body_p, feature_angle=28.0)
+                act = self.plotter.add_mesh(
+                    wp_shaded,
+                    color='#cbd5e1',
+                    ambient=0.22,
+                    diffuse=0.72,
+                    specular=0.28,
+                    specular_power=22.0,
+                    smooth_shading=True,
                 )
+                act.user_matrix = M_wp
                 self.workpiece_actors[wid] = act
+                grp.append(act)
+                if wp_edges is not None:
+                    e_act = self.plotter.add_mesh(wp_edges, color='#1e293b', line_width=1.35, opacity=0.88)
+                    e_act.user_matrix = M_wp
+                    grp.append(e_act)
 
-            # 内缩工装台
+            # 仅当配置显式启用工作台且尺寸有效时绘制工作台（默认关闭，不产生多余方台）
             sx, sy, sz = wsum.stand_size_xyz_m
-            ox, oy = wsum.T_map_workpiece.xyz_m[0], wsum.T_map_workpiece.xyz_m[1]
-            stand = pv.Box(bounds=(ox - 0.5 * sx, ox + 0.5 * sx, oy - 0.5 * sy, oy + 0.5 * sy, 0.0, sz))
-            self.plotter.add_mesh(stand, color='#334155', opacity=0.88)
+            stand_enabled = bool(cfg_wps.get(wid, {}).get('enable_workstand', False))
+            if stand_enabled and sx > 1e-3 and sy > 1e-3 and sz > 1e-3:
+                ox, oy = wsum.T_map_workpiece.xyz_m[0], wsum.T_map_workpiece.xyz_m[1]
+                stand = pv.Box(bounds=(ox - 0.5 * sx, ox + 0.5 * sx, oy - 0.5 * sy, oy + 0.5 * sy, 0.0, sz))
+                self.plotter.add_mesh(stand, color='#334155', opacity=0.88)
 
-            # 随动定位压块（橙色醒目标识）
+            # 若配置含压块，在 workpiece_frame 局部系构建并绑定 M_wp 同步随动
             for cl in wsum.clamps:
-                cx, cy, cz = cl.center_map_m
+                cx, cy, cz = cl.center_wp_m
                 dx, dy, dz = cl.size_xyz_m
                 cbox = pv.Box(bounds=(cx - 0.5 * dx, cx + 0.5 * dx, cy - 0.5 * dy, cy + 0.5 * dy, cz - 0.5 * dz, cz + 0.5 * dz))
-                self.plotter.add_mesh(cbox, color='#fb923c', opacity=0.95)
+                c_act = self.plotter.add_mesh(cbox, color='#fb923c', opacity=0.95)
+                c_act.user_matrix = M_wp
+                grp.append(c_act)
 
-        # 车间级环境障碍物（同时支持参数化障碍盒与上传的 3D 环境 CAD 网格，支持实时 6-DoF 调位）
+            self.workpiece_group_actors[wid] = grp
+
+        # 车间级环境障碍物（同时支持可调长宽高的障碍盒与上传的 3D 环境 CAD 网格，支持实时 6-DoF 调位）
         self.env_actors.clear()
+        self.env_group_actors.clear()
         self._env_kind_by_id.clear()
+        self._env_size_by_id.clear()
         self._add_env_obstacle_actors(assets_root, plan.environment_obstacles_map)
 
-        # 3. 焊缝分色渲染（按可达 / 摆放遮挡 / 相机视野遮挡 / 其他不可达）
-        color_buckets: Dict[int, List[pv.PolyData]] = {0: [], 1: [], 2: [], 3: []}
-        for aud in plan.reachability_audit:
-            pts = np.asarray(aud.pts_map_m, dtype=np.float64)
-            if len(pts) < 2:
-                continue
-            self._seam_pts_map[aud.seam_id] = pts
-            self._seam_centers[aud.seam_id] = np.mean(pts, axis=0)
-            codes = aud.point_state_codes if len(aud.point_state_codes) == len(pts) else [0] * len(pts)
-            for k in range(len(pts) - 1):
-                c0, c1 = int(codes[k]), int(codes[k + 1])
-                code = 0 if (c0 == 0 and c1 == 0) else max(c0, c1)
-                color_buckets.setdefault(code, []).append(_polyline_mesh(pts[k:k + 2]))
-
+        # 3. 焊缝按所属工件在 workpiece_frame 局部系分色渲染，并绑定工件的 M_wp 实现 6-DoF 实时同步联动
         bucket_colors = {
             0: ('#22c55e', 5.0),   # 亮绿：双重可达
             1: ('#64748b', 3.0),   # 暗灰：摆放/结构遮挡
             2: ('#e879f9', 5.0),   # 洋红：精配准相机视野遮挡
             3: ('#ef4444', 4.5),   # 亮红：其他不可达（IK/FCL/CoM/最小段）
         }
-        for code, segs in color_buckets.items():
-            if segs:
-                col, lw = bucket_colors[code]
-                self.plotter.add_mesh(pv.merge(segs), color=col, line_width=lw, render_lines_as_tubes=True)
+        buckets_by_wp: Dict[str, Dict[int, List[pv.PolyData]]] = {}
+        for aud in plan.reachability_audit:
+            wid = aud.workpiece_id
+            pts_wp = np.asarray(aud.pts_wp_m, dtype=np.float64)
+            pts_map = np.asarray(aud.pts_map_m, dtype=np.float64)
+            if len(pts_wp) < 2:
+                continue
+            self._seam_wid[aud.seam_id] = wid
+            self._seam_pts_wp[aud.seam_id] = pts_wp
+            self._seam_pts_map[aud.seam_id] = pts_map if len(pts_map) == len(pts_wp) else pts_wp
+            self._seam_centers[aud.seam_id] = np.mean(self._seam_pts_map[aud.seam_id], axis=0)
+            wp_b = buckets_by_wp.setdefault(wid, {0: [], 1: [], 2: [], 3: []})
+            codes = aud.point_state_codes if len(aud.point_state_codes) == len(pts_wp) else [0] * len(pts_wp)
+            for k in range(len(pts_wp) - 1):
+                c0, c1 = int(codes[k]), int(codes[k + 1])
+                code = 0 if (c0 == 0 and c1 == 0) else max(c0, c1)
+                wp_b.setdefault(code, []).append(_polyline_mesh(pts_wp[k:k + 2]))
+
+        for wid, wp_b in buckets_by_wp.items():
+            M_wp = self._wp_cur_matrix.get(wid, np.eye(4, dtype=np.float64))
+            grp = self.workpiece_group_actors.setdefault(wid, [])
+            for code, segs in wp_b.items():
+                if segs:
+                    col, lw = bucket_colors[code]
+                    s_act = self.plotter.add_mesh(pv.merge(segs), color=col, line_width=lw, render_lines_as_tubes=True)
+                    s_act.user_matrix = M_wp
+                    grp.append(s_act)
 
         # 4. 焊接站位标记、朝向箭头与 2D 避障移动路线
         lbl_pts = []
@@ -388,12 +494,21 @@ class WeldSceneWidget(QWidget):
         self.plotter.render()
 
     def highlight_seam(self, seam_id: Optional[str]) -> None:
-        """在 3D 视窗中用亮黄色粗管高亮指定焊缝。"""
+        """在 3D 视窗中用亮黄色粗管高亮指定焊缝（绑定所属工件矩阵以随工件实时同步移动）。"""
         self._selected_seam_id = seam_id
         if self.selected_seam_actor is not None:
             self.plotter.remove_actor(self.selected_seam_actor, render=False)
             self.selected_seam_actor = None
-        if seam_id and seam_id in self._seam_pts_map:
+        if seam_id and seam_id in self._seam_pts_wp:
+            pts_wp = self._seam_pts_wp[seam_id]
+            wid = self._seam_wid.get(seam_id)
+            if len(pts_wp) >= 2:
+                self.selected_seam_actor = self.plotter.add_mesh(
+                    _polyline_mesh(pts_wp), color='#facc15', line_width=9.0, render_lines_as_tubes=True, render=False,
+                )
+                if wid and wid in self._wp_cur_matrix:
+                    self.selected_seam_actor.user_matrix = self._wp_cur_matrix[wid]
+        elif seam_id and seam_id in self._seam_pts_map:
             pts = self._seam_pts_map[seam_id]
             if len(pts) >= 2:
                 self.selected_seam_actor = self.plotter.add_mesh(
@@ -441,32 +556,47 @@ class WeldSceneWidget(QWidget):
         self.plotter.render()
 
     def _add_env_obstacle_actors(self, assets_root: str, obstacles: Sequence[Dict[str, Any]]) -> None:
-        """向 3D 视窗添加全部环境障碍物（同时支持上传的 3D CAD 网格与参数化障碍盒）。"""
+        """向 3D 视窗添加全部环境障碍物（障碍盒由单位立方体构建以支持 60 FPS 实时调整长宽高）。"""
         for idx, obs in enumerate(obstacles or []):
             oid = str(obs.get('obstacle_id') or f'env_obs_{idx + 1:02d}')
             kind = str(obs.get('kind') or ('mesh' if obs.get('mesh_path') else 'box'))
             col = str(obs.get('color_hex', '#64748b'))
             enabled = bool(obs.get('enabled', True))
             self._env_kind_by_id[oid] = kind
+            grp: List[Any] = []
             if kind == 'mesh' and obs.get('mesh_path'):
                 mp = os.path.normpath(os.path.join(assets_root, obs['mesh_path']))
                 if not os.path.isfile(mp):
                     continue
-                em = pv.read(mp)
-                act = self.plotter.add_mesh(em, color=col, opacity=0.82, smooth_shading=True)
+                em_shaded, em_edges = _prepare_crisp_cad_mesh(mp, feature_angle=28.0)
                 xyz = obs.get('xyz_m', obs.get('center_xyz_m', [0.0, 0.0, 0.0]))
                 rpy = obs.get('rpy_deg', [0.0, 0.0, 0.0])
                 sc = float(obs.get('scale', 1.0))
-                act.user_matrix = _pose_scale_matrix(xyz, rpy, scale=sc)
+                M = _pose_scale_matrix(xyz, rpy, scale=sc)
+                act = self.plotter.add_mesh(em_shaded, color=col, opacity=0.86, ambient=0.22, diffuse=0.72, smooth_shading=True)
+                act.user_matrix = M
+                act.SetVisibility(enabled)
+                grp.append(act)
+                if em_edges is not None:
+                    e_act = self.plotter.add_mesh(em_edges, color='#1e293b', line_width=1.2)
+                    e_act.user_matrix = M
+                    e_act.SetVisibility(enabled)
+                    grp.append(e_act)
+                self._env_size_by_id[oid] = list(obs.get('size_xyz_m', [0.4, 0.4, 1.0]))
             else:
-                dx, dy, dz = obs.get('size_xyz_m', [0.4, 0.4, 1.0])
-                obox = pv.Box(bounds=(-0.5 * dx, 0.5 * dx, -0.5 * dy, 0.5 * dy, -0.5 * dz, 0.5 * dz))
-                act = self.plotter.add_mesh(obox, color=col, opacity=0.72)
+                sz = [float(v) for v in obs.get('size_xyz_m', [0.4, 0.4, 1.0])]
+                self._env_size_by_id[oid] = sz
+                unit_box = pv.Box(bounds=(-0.5, 0.5, -0.5, 0.5, -0.5, 0.5))
                 xyz = obs.get('center_xyz_m', obs.get('xyz_m', [0.0, 0.0, 0.5]))
                 rpy = obs.get('rpy_deg', [0.0, 0.0, 0.0])
-                act.user_matrix = _pose_scale_matrix(xyz, rpy, scale=1.0)
-            act.SetVisibility(enabled)
-            self.env_actors[oid] = act
+                M = _pose_box_matrix(xyz, rpy, sz)
+                act = self.plotter.add_mesh(unit_box, color=col, opacity=0.78, show_edges=True, edge_color='#0f172a', line_width=1.5)
+                act.user_matrix = M
+                act.SetVisibility(enabled)
+                grp.append(act)
+            if grp:
+                self.env_actors[oid] = grp[0]
+                self.env_group_actors[oid] = grp
 
     def _load_robot_actors(self, assets_root: str, cfg: Dict[str, Any], torch_g: BentTorchSensorModel) -> None:
         """加载机器狗、机械臂、焊枪与相机 3D 网格（支持脱敏占位目录与用户自定义上传 CAD 替换）。"""
@@ -529,21 +659,29 @@ class WeldSceneWidget(QWidget):
             self.sensor_actor = self.plotter.add_mesh(sensor_m, color='#2563eb', metallic=0.25, roughness=0.4)
 
     def load_workspace_preview(self, assets_root: str, ws_state: Dict[str, Any], cfg: Dict[str, Any]) -> None:
-        """无规划结果或刚上传新 CAD 时，直接渲染可交互调位的 3D 场景预览。"""
+        """无规划结果或刚上传/调位 CAD 时，渲染带锐边轮廓与同步焊缝标注的 3D 交互预览。"""
         from core.kinematics_zu7 import Zu7Kinematics
         from core.q2b_posture import STANCE_MODES, make_station_transforms
 
         self.assets_root = assets_root
         self.plan = None
         self.anim_builder = None
+        self._selected_seam_id = None
         self._seam_centers.clear()
         self._seam_pts_map.clear()
+        self._seam_pts_wp.clear()
+        self._seam_wid.clear()
         self.workpiece_actors.clear()
+        self.workpiece_group_actors.clear()
+        self._wp_cur_matrix.clear()
         self.env_actors.clear()
+        self.env_group_actors.clear()
         self._env_kind_by_id.clear()
+        self._env_size_by_id.clear()
 
         self.plotter.clear()
         self.plotter.set_background('#0d1424', top='#18253e')
+        self._setup_cad_lighting()
         self.plotter.add_axes(color='#cbd5e1')
 
         floor = pv.Plane(center=(1.5, 0.0, -0.002), direction=(0, 0, 1), i_size=12.0, j_size=8.0, i_resolution=24, j_resolution=16)
@@ -551,16 +689,62 @@ class WeldSceneWidget(QWidget):
 
         for w in ws_state.get('workpieces', []):
             wid = w['workpiece_id']
+            enabled = bool(w.get('enabled', True))
+            M_wp = _pose_scale_matrix(w['xyz_m'], w['rpy_deg'], float(w.get('scale', 1.0)))
+            self._wp_cur_matrix[wid] = M_wp
+            grp: List[Any] = []
+
             body_p = os.path.normpath(os.path.join(assets_root, w['body_mesh']))
             if os.path.isfile(body_p):
-                act = self.plotter.add_mesh(pv.read(body_p), color='#94a3b8', metallic=0.35, roughness=0.45, smooth_shading=True)
-                act.user_matrix = _pose_scale_matrix(w['xyz_m'], w['rpy_deg'], float(w.get('scale', 1.0)))
-                act.SetVisibility(bool(w.get('enabled', True)))
+                wp_shaded, wp_edges = _prepare_crisp_cad_mesh(body_p, feature_angle=28.0)
+                act = self.plotter.add_mesh(
+                    wp_shaded,
+                    color='#cbd5e1',
+                    ambient=0.22,
+                    diffuse=0.72,
+                    specular=0.28,
+                    specular_power=22.0,
+                    smooth_shading=True,
+                )
+                act.user_matrix = M_wp
+                act.SetVisibility(enabled)
                 self.workpiece_actors[wid] = act
-            sx, sy, sz = w.get('stand_size_xyz_m', [0.6, 0.5, 0.45])
-            ox, oy = w['xyz_m'][0], w['xyz_m'][1]
-            stand = pv.Box(bounds=(ox - 0.5 * sx, ox + 0.5 * sx, oy - 0.5 * sy, oy + 0.5 * sy, 0.0, sz))
-            self.plotter.add_mesh(stand, color='#334155', opacity=0.82)
+                grp.append(act)
+                if wp_edges is not None:
+                    e_act = self.plotter.add_mesh(wp_edges, color='#1e293b', line_width=1.35, opacity=0.88)
+                    e_act.user_matrix = M_wp
+                    e_act.SetVisibility(enabled)
+                    grp.append(e_act)
+
+            # 同步渲染该工件在 workpiece_frame 下的全部焊缝标注（随工件 6-DoF 调位同步移动）
+            seam_segs: List[pv.PolyData] = []
+            for s in w.get('seams_preview_wp', []):
+                pts_wp = np.asarray(s.get('pts_wp_m', []), dtype=np.float64)
+                if len(pts_wp) < 2:
+                    continue
+                sid = str(s.get('seam_id', ''))
+                if sid:
+                    self._seam_wid[sid] = wid
+                    self._seam_pts_wp[sid] = pts_wp
+                    pts_h = np.hstack([pts_wp, np.ones((len(pts_wp), 1), dtype=np.float64)])
+                    pts_m = (M_wp @ pts_h.T).T[:, :3]
+                    self._seam_pts_map[sid] = pts_m
+                    self._seam_centers[sid] = np.mean(pts_m, axis=0)
+                seam_segs.append(_polyline_mesh(pts_wp))
+            if seam_segs:
+                s_act = self.plotter.add_mesh(pv.merge(seam_segs), color='#f97316', line_width=4.8, render_lines_as_tubes=True)
+                s_act.user_matrix = M_wp
+                s_act.SetVisibility(enabled)
+                grp.append(s_act)
+
+            # 仅显式开启工作台时才绘制
+            sx, sy, sz = w.get('stand_size_xyz_m', [0.0, 0.0, 0.0])
+            if w.get('enable_workstand', False) and sx > 1e-3 and sy > 1e-3 and sz > 1e-3:
+                ox, oy = w['xyz_m'][0], w['xyz_m'][1]
+                stand = pv.Box(bounds=(ox - 0.5 * sx, ox + 0.5 * sx, oy - 0.5 * sy, oy + 0.5 * sy, 0.0, sz))
+                self.plotter.add_mesh(stand, color='#334155', opacity=0.82)
+
+            self.workpiece_group_actors[wid] = grp
 
         self._add_env_obstacle_actors(assets_root, ws_state.get('environment_obstacles', []))
 
@@ -600,11 +784,25 @@ class WeldSceneWidget(QWidget):
         self.reset_overview()
 
     def update_workpiece_preview_pose(self, wid: str, xyz_m: Sequence[float], rpy_deg: Sequence[float], scale: float = 1.0) -> None:
-        """60 FPS 实时刷新指定工件在 3D 视窗中的 6-DoF 摆放位姿与缩放。"""
-        act = self.workpiece_actors.get(wid)
-        if act is not None:
-            act.user_matrix = _pose_scale_matrix(xyz_m, rpy_deg, scale=scale)
-            self.plotter.render()
+        """60 FPS 实时刷新工件本体、锐边轮廓线、全部焊缝标注与高亮焊缝的 6-DoF 摆放位姿。"""
+        grp = self.workpiece_group_actors.get(wid)
+        if not grp:
+            return
+        M = _pose_scale_matrix(xyz_m, rpy_deg, scale=scale)
+        self._wp_cur_matrix[wid] = M
+        for act in grp:
+            act.user_matrix = M
+        if self._selected_seam_id and self._seam_wid.get(self._selected_seam_id) == wid and self.selected_seam_actor is not None:
+            self.selected_seam_actor.user_matrix = M
+        # 同步刷新 3D 焊缝拾取索引，使移动后右键点击/聚焦焊缝依然准确命中
+        for sid, swid in self._seam_wid.items():
+            if swid == wid and sid in self._seam_pts_wp:
+                pts_wp = self._seam_pts_wp[sid]
+                pts_h = np.hstack([pts_wp, np.ones((len(pts_wp), 1), dtype=np.float64)])
+                pts_m = (M @ pts_h.T).T[:, :3]
+                self._seam_pts_map[sid] = pts_m
+                self._seam_centers[sid] = np.mean(pts_m, axis=0)
+        self.plotter.render()
 
     def update_env_preview_pose(
         self,
@@ -612,15 +810,23 @@ class WeldSceneWidget(QWidget):
         xyz_m: Sequence[float],
         rpy_deg: Sequence[float],
         scale: float = 1.0,
+        size_xyz_m: Optional[Sequence[float]] = None,
         enabled: bool = True,
     ) -> None:
-        """60 FPS 实时刷新指定环境障碍 CAD/盒体在 3D 视窗中的 6-DoF 位姿、缩放与可见性。"""
-        act = self.env_actors.get(oid)
-        if act is not None:
-            sc = scale if self._env_kind_by_id.get(oid) == 'mesh' else 1.0
-            act.user_matrix = _pose_scale_matrix(xyz_m, rpy_deg, scale=sc)
+        """60 FPS 实时刷新环境障碍 CAD/盒体的 6-DoF 位姿、长宽高/缩放与可见性。"""
+        grp = self.env_group_actors.get(oid)
+        if not grp:
+            return
+        if self._env_kind_by_id.get(oid) == 'mesh':
+            M = _pose_scale_matrix(xyz_m, rpy_deg, scale=scale)
+        else:
+            sz = list(size_xyz_m) if size_xyz_m is not None else self._env_size_by_id.get(oid, [0.4, 0.4, 1.0])
+            self._env_size_by_id[oid] = sz
+            M = _pose_box_matrix(xyz_m, rpy_deg, sz)
+        for act in grp:
+            act.user_matrix = M
             act.SetVisibility(bool(enabled))
-            self.plotter.render()
+        self.plotter.render()
 
     def close_plotter(self) -> None:
         """释放 VTK OpenGL 上下文，避免窗口退出时报段错误。"""

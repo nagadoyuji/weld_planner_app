@@ -136,8 +136,19 @@ class PlanningJobManager:
             wp_items = []
             for wid, wp_cfg in cfg['scene']['workpieces'].items():
                 we = cfg['_wp_derived'][wid]
+                seams_preview_wp = []
                 try:
-                    scnt = len(get_workpiece_seams_raw(seams_raw, wid))
+                    raw_seams = get_workpiece_seams_raw(seams_raw, wid)
+                    scnt = len(raw_seams)
+                    # 返回 workpiece_frame 局部焊缝折线（供 3D 视窗随工件实时 6-DoF 同步移动）
+                    inv_scale = 1.0 / float(we['scale']) if abs(float(we['scale'])) > 1e-9 else 1.0
+                    for s in raw_seams:
+                        pts_raw = s.get('points') if 'points' in s else s.get('pts_local', [])
+                        if len(pts_raw) >= 2:
+                            seams_preview_wp.append({
+                                'seam_id': str(s.get('name') or s.get('id') or ''),
+                                'pts_wp_m': [[round(float(c) * inv_scale, 5) for c in p[:3]] for p in pts_raw],
+                            })
                 except Exception:
                     scnt = 0
                 wp_items.append({
@@ -148,12 +159,14 @@ class PlanningJobManager:
                     'welds_mesh': we['welds_mesh'],
                     'seams_file': we['seams_file'] or cfg['scene'].get('seams_file', ''),
                     'seam_count': scnt,
+                    'seams_preview_wp': seams_preview_wp,
                     'xyz_m': [round(float(v), 5) for v in we['xyz_m']],
                     'rpy_deg': [round(float(v), 3) for v in we['rpy_deg']],
                     'scale': round(float(we['scale']), 5),
                     'bbox_min_wp_m': [round(float(v), 5) for v in we['bbox_min_wp_m']],
                     'bbox_max_wp_m': [round(float(v), 5) for v in we['bbox_max_wp_m']],
-                    'stand_footprint_xy_m': [round(float(v), 4) for v in wp_cfg.get('stand_footprint_xy_m', [0.6, 0.5])],
+                    'enable_workstand': bool(we.get('enable_workstand', False)),
+                    'stand_footprint_xy_m': [round(float(v), 4) for v in wp_cfg.get('stand_footprint_xy_m', [0.0, 0.0])],
                     'stand_size_xyz_m': [round(float(v), 4) for v in we['stand_size_xyz_m']],
                     'clamps': we['clamps'],
                 })
@@ -266,7 +279,8 @@ class PlanningJobManager:
                         'T_map_workpiece': {'xyz_m': [new_x, 0.0, 0.45], 'rpy_deg': [0.0, 0.0, 0.0]},
                         'bbox_min_m': bmin,
                         'bbox_max_m': bmax,
-                        'stand_footprint_xy_m': [round(max(0.25, 0.70 * lx), 3), round(max(0.25, 0.70 * ly), 3)],
+                        'enable_workstand': False,
+                        'stand_footprint_xy_m': [0.0, 0.0],
                         'clamps_in_workpiece_frame': [],
                     }
                     if iid not in cfg['scene']['workpiece_order']:

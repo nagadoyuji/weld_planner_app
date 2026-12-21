@@ -412,12 +412,14 @@ class ComponentCollisionAuditor:
         self.we = we
         self.mesh_map = _transform_mesh_to_map(we['body_mesh_abs'], we['T_map_wp'], scale=float(we.get('scale', 1.0)))
 
-        # 汇总静态盒子障碍：工装台 + 工件随动压块 + 车间级固定障碍（支持 box 与上传的 3D 环境 CAD mesh）
-        st_sz = we['stand_size_xyz_m']
-        st_c = [we['xyz_m'][0], we['xyz_m'][1], 0.5 * st_sz[2]]
-        self.static_boxes: List[Tuple[str, np.ndarray, np.ndarray]] = [
-            ('workstand', np.asarray(st_c, dtype=np.float64), np.asarray(st_sz, dtype=np.float64)),
-        ]
+        # 汇总静态盒子障碍：可选工装台 + 工件随动压块 + 车间级固定障碍（支持 box 与上传的 3D 环境 CAD mesh）
+        self.static_boxes: List[Tuple[str, np.ndarray, np.ndarray]] = []
+        st_sz = we.get('stand_size_xyz_m', [0.0, 0.0, 0.0])
+        if we.get('enable_workstand', False) and st_sz[0] > 1e-3 and st_sz[1] > 1e-3 and st_sz[2] > 1e-3:
+            st_c = [we['xyz_m'][0], we['xyz_m'][1], 0.5 * st_sz[2]]
+            self.static_boxes.append(
+                ('workstand', np.asarray(st_c, dtype=np.float64), np.asarray(st_sz, dtype=np.float64))
+            )
         for cl in we['clamps']:
             self.static_boxes.append((
                 f"clamp:{cl['name']}",

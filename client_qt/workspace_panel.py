@@ -58,8 +58,8 @@ class WorkspaceAssetsPanel(QWidget):
     reset_workspace_requested = Signal()
 
     # 实时 3D 预览信号（修改数值立即刷新 3D 矩阵，不等待后端）
-    workpiece_preview_changed = Signal(str, list, list, float)         # wid, xyz, rpy_deg, scale
-    env_preview_changed = Signal(str, list, list, float, bool)         # oid, xyz, rpy_deg, scale, enabled
+    workpiece_preview_changed = Signal(str, list, list, float)                 # wid, xyz, rpy_deg, scale
+    env_preview_changed = Signal(str, list, list, float, list, bool)           # oid, xyz, rpy_deg, scale, size_xyz, enabled
 
     # 持久化提交到后端与快速重算信号
     workpiece_transform_commit = Signal(str, object)          # wid, WorkpieceTransformUpdate
@@ -218,20 +218,29 @@ class WorkspaceAssetsPanel(QWidget):
         self.sp_env_r = _make_spin(-180.0, 180.0, 5.0, 1, '°')
         self.sp_env_p = _make_spin(-180.0, 180.0, 5.0, 1, '°')
         self.sp_env_yaw = _make_spin(-180.0, 180.0, 5.0, 1, '°')
+        self.sp_env_lx = _make_spin(0.02, 10.0, 0.05, 3, ' m')
+        self.sp_env_ly = _make_spin(0.02, 10.0, 0.05, 3, ' m')
+        self.sp_env_lz = _make_spin(0.02, 6.0, 0.05, 3, ' m')
+        self.sp_env_lx.setValue(0.40)
+        self.sp_env_ly.setValue(0.40)
+        self.sp_env_lz.setValue(1.00)
         self.sp_env_scale = _make_spin(0.001, 10.0, 0.05, 3, '×')
         self.sp_env_scale.setValue(1.0)
         self.chk_env_en = QCheckBox('启用碰撞避障')
         env_g.addWidget(QLabel('X:'), 0, 0); env_g.addWidget(self.sp_env_x, 0, 1)
         env_g.addWidget(QLabel('Y:'), 0, 2); env_g.addWidget(self.sp_env_y, 0, 3)
         env_g.addWidget(QLabel('Z:'), 1, 0); env_g.addWidget(self.sp_env_z, 1, 1)
-        env_g.addWidget(QLabel('缩放:'), 1, 2); env_g.addWidget(self.sp_env_scale, 1, 3)
-        env_g.addWidget(QLabel('Roll:'), 2, 0); env_g.addWidget(self.sp_env_r, 2, 1)
-        env_g.addWidget(QLabel('Pitch:'), 2, 2); env_g.addWidget(self.sp_env_p, 2, 3)
-        env_g.addWidget(QLabel('Yaw:'), 3, 0); env_g.addWidget(self.sp_env_yaw, 3, 1)
+        env_g.addWidget(QLabel('网格缩放:'), 1, 2); env_g.addWidget(self.sp_env_scale, 1, 3)
+        env_g.addWidget(QLabel('长 Lx:'), 2, 0); env_g.addWidget(self.sp_env_lx, 2, 1)
+        env_g.addWidget(QLabel('宽 Ly:'), 2, 2); env_g.addWidget(self.sp_env_ly, 2, 3)
+        env_g.addWidget(QLabel('高 Lz:'), 3, 0); env_g.addWidget(self.sp_env_lz, 3, 1)
         env_g.addWidget(self.chk_env_en, 3, 2, 1, 2)
+        env_g.addWidget(QLabel('Roll:'), 4, 0); env_g.addWidget(self.sp_env_r, 4, 1)
+        env_g.addWidget(QLabel('Pitch:'), 4, 2); env_g.addWidget(self.sp_env_p, 4, 3)
+        env_g.addWidget(QLabel('Yaw:'), 5, 0); env_g.addWidget(self.sp_env_yaw, 5, 1)
         env_l.addLayout(env_g)
 
-        self.btn_commit_env = QPushButton('保存障碍 6-DoF 位姿到服务端')
+        self.btn_commit_env = QPushButton('保存障碍尺寸与 6-DoF 位姿到服务端')
         env_l.addWidget(self.btn_commit_env)
         lay.addWidget(env_box)
 
@@ -266,7 +275,11 @@ class WorkspaceAssetsPanel(QWidget):
         self.btn_add_env_box.clicked.connect(self._on_add_env_box)
         self.btn_del_env.clicked.connect(self._on_del_env)
         self.btn_commit_env.clicked.connect(self._on_commit_env)
-        for sp in (self.sp_env_x, self.sp_env_y, self.sp_env_z, self.sp_env_r, self.sp_env_p, self.sp_env_yaw, self.sp_env_scale):
+        for sp in (
+            self.sp_env_x, self.sp_env_y, self.sp_env_z,
+            self.sp_env_r, self.sp_env_p, self.sp_env_yaw,
+            self.sp_env_lx, self.sp_env_ly, self.sp_env_lz, self.sp_env_scale,
+        ):
             sp.valueChanged.connect(self._emit_env_preview)
         self.chk_env_en.toggled.connect(self._emit_env_preview)
 
@@ -320,16 +333,17 @@ class WorkspaceAssetsPanel(QWidget):
             self.tbl_wps.selectRow(sel_r)
             self._populate_wp_spins(wps[sel_r]['workpiece_id'])
 
-        # 刷新环境障碍表
+        # 刷新环境障碍表（新增障碍时优先选中最新项以便立刻调整长宽高与位置）
         prev_oid = self._selected_env_id()
+        prev_cnt = len(self._env_by_id)
         envs = ws.get('environment_obstacles', [])
         self._env_by_id = {e['obstacle_id']: e for e in envs}
         self.tbl_envs.blockSignals(True)
         self.tbl_envs.setRowCount(len(envs))
-        sel_e = 0
+        sel_e = len(envs) - 1 if (len(envs) > prev_cnt and envs) else 0
         for r, e in enumerate(envs):
             oid = e['obstacle_id']
-            if oid == prev_oid:
+            if oid == prev_oid and len(envs) <= prev_cnt:
                 sel_e = r
             it0 = QTableWidgetItem(oid)
             it0.setData(Qt.UserRole, oid)
@@ -385,14 +399,22 @@ class WorkspaceAssetsPanel(QWidget):
         self._loading = True
         xyz = e.get('xyz_m', [0.0, 0.0, 0.0])
         rpy = e.get('rpy_deg', [0.0, 0.0, 0.0])
+        sz = e.get('size_xyz_m', [0.4, 0.4, 1.0])
+        is_mesh = (e.get('kind') == 'mesh')
         self.sp_env_x.setValue(float(xyz[0]))
         self.sp_env_y.setValue(float(xyz[1]))
         self.sp_env_z.setValue(float(xyz[2]))
         self.sp_env_r.setValue(float(rpy[0]))
         self.sp_env_p.setValue(float(rpy[1]))
         self.sp_env_yaw.setValue(float(rpy[2]))
+        self.sp_env_lx.setValue(float(sz[0]))
+        self.sp_env_ly.setValue(float(sz[1]))
+        self.sp_env_lz.setValue(float(sz[2]))
+        self.sp_env_lx.setEnabled(not is_mesh)
+        self.sp_env_ly.setEnabled(not is_mesh)
+        self.sp_env_lz.setEnabled(not is_mesh)
         self.sp_env_scale.setValue(float(e.get('scale', 1.0)))
-        self.sp_env_scale.setEnabled(e.get('kind') == 'mesh')
+        self.sp_env_scale.setEnabled(is_mesh)
         self.chk_env_en.setChecked(bool(e.get('enabled', True)))
         self._loading = False
 
@@ -500,16 +522,20 @@ class WorkspaceAssetsPanel(QWidget):
             return
         xyz = [float(self.sp_env_x.value()), float(self.sp_env_y.value()), float(self.sp_env_z.value())]
         rpy = [float(self.sp_env_r.value()), float(self.sp_env_p.value()), float(self.sp_env_yaw.value())]
-        self.env_preview_changed.emit(oid, xyz, rpy, float(self.sp_env_scale.value()), self.chk_env_en.isChecked())
+        sz = [float(self.sp_env_lx.value()), float(self.sp_env_ly.value()), float(self.sp_env_lz.value())]
+        self.env_preview_changed.emit(oid, xyz, rpy, float(self.sp_env_scale.value()), sz, self.chk_env_en.isChecked())
 
     def _on_commit_env(self) -> None:
         oid = self._selected_env_id()
         if not oid:
             return
+        e = self._env_by_id.get(oid, {})
+        is_mesh = (e.get('kind') == 'mesh')
         upd = EnvironmentObstacleTransformUpdate(
             xyz_m=[float(self.sp_env_x.value()), float(self.sp_env_y.value()), float(self.sp_env_z.value())],
             rpy_deg=[float(self.sp_env_r.value()), float(self.sp_env_p.value()), float(self.sp_env_yaw.value())],
-            scale=float(self.sp_env_scale.value()),
+            scale=float(self.sp_env_scale.value()) if is_mesh else None,
+            size_xyz_m=[float(self.sp_env_lx.value()), float(self.sp_env_ly.value()), float(self.sp_env_lz.value())] if (not is_mesh) else None,
             enabled=self.chk_env_en.isChecked(),
         )
         self.env_transform_commit.emit(oid, upd)

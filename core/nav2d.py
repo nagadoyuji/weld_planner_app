@@ -94,7 +94,7 @@ def dog_pose_valid(
                 return False
 
     for we in wp_entries:
-        if obb_hits_aabb(x, y, yaw, hl, hw, we['stand_box']):
+        if we.get('stand_box') is not None and obb_hits_aabb(x, y, yaw, hl, hw, we['stand_box']):
             return False
         if deck_top_z + 0.05 >= we['wp_z']:
             if obb_hits_aabb(x, y, yaw, hl, hw, we['wp_box']):
