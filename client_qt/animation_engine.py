@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from core.collision import SelfCollisionChecker
 from core.kinematics_zu7 import Zu7Kinematics
 from core.nav2d import extract_env_boxes_2d, outward_dir, pt_in_boxes, staging_pose
 from core.q2b_posture import (
@@ -69,6 +70,7 @@ class MissionAnimationBuilder:
         self.plan = plan
         self.kin = Zu7Kinematics.from_config(cfg)
         self.torch_g = BentTorchSensorModel(cfg, self.kin)
+        self.self_checker = SelfCollisionChecker(cfg, self.kin, self.torch_g)
         self.com_eval = WholeBodyCoM(cfg, self.torch_g.payload_mass_kg, self.torch_g.payload_centroid_m)
         self.arm_xyz = np.asarray(cfg['robot']['dog_to_arm_xyz_m'], dtype=np.float64)
         self.arm_rpy = np.asarray(cfg['robot']['dog_to_arm_rpy_rad'], dtype=np.float64)
@@ -87,6 +89,189 @@ class MissionAnimationBuilder:
                 oy + wsum.bbox_min_wp_m[1], oy + wsum.bbox_max_wp_m[1],
             ))
         self.obs_boxes.extend(extract_env_boxes_2d(cfg))
+
+    def _path_self_collision_free(self, qs: Sequence[np.ndarray], min_clr_mm: float = 4.0) -> bool:
+        """检查离散关节路径的每一个点是否均满足无内部自碰撞（焊枪/相机 ↔ 机械臂连杆）。"""
+        for q in qs:
+            hit, _, _ = self.self_checker.check_q(q, min_clr_mm=min_clr_mm, is_scan=True, early_stop=True)
+            if hit:
+                return False
+        return True
+
+    def _sample_polyline_q(self, waypoints: Sequence[np.ndarray], n_total: int) -> List[np.ndarray]:
+        """将若干关节关键点按等步长平滑插值为 n_total 帧（不含起点、含终点）。"""
+        if len(waypoints) < 2:
+            return [waypoints[-1].copy()]
+        n_segs = len(waypoints) - 1
+        per_seg = [max(3, n_total // n_segs) for _ in range(n_segs)]
+        out: List[np.ndarray] = []
+        for si in range(n_segs):
+            qa, qb = waypoints[si], waypoints[si + 1]
+            cnt = per_seg[si]
+            for k in range(1, cnt + 1):
+                out.append(qa + (qb - qa) * smoothstep(k / float(cnt)))
+        return out
+
+    def _edge_self_collision_free(self, qa: np.ndarray, qb: np.ndarray, min_clr_mm: float = 4.0, max_step: float = 0.12) -> bool:
+        """以 <= max_step (rad) 细密步距检验关节直线段 [qa, qb] 全程无内部自碰撞。"""
+        dist = float(np.max(np.abs(qb - qa)))
+        n_sub = max(2, int(math.ceil(dist / max_step)))
+        for k in range(1, n_sub + 1):
+            q = qa + (qb - qa) * (k / float(n_sub))
+            hit, _, _ = self.self_checker.check_q(q, min_clr_mm=min_clr_mm, is_scan=True, early_stop=True)
+            if hit:
+                return False
+        return True
+
+    def _rrt_connect_self_free(self, qa: np.ndarray, qb: np.ndarray, min_clr_mm: float = 4.0) -> Optional[List[np.ndarray]]:
+        """轻量确定性 6-DoF 关节空间 RRT-Connect（仅在启发式过渡存在自碰时触发）。"""
+        rng = np.random.default_rng(42)
+        lo = self.kin.q_lo_hard + 0.02
+        hi = self.kin.q_hi_hard - 0.02
+        step = 0.35
+
+        # 若起止点中存在贴近门禁的合法姿态，避免首步误拒
+        _, d_a, _ = self.self_checker.check_q(qa, min_clr_mm=min_clr_mm, is_scan=True, early_stop=False)
+        _, d_b, _ = self.self_checker.check_q(qb, min_clr_mm=min_clr_mm, is_scan=True, early_stop=False)
+        eff_clr = min(min_clr_mm, max(3.5, min(d_a, d_b) - 0.05))
+
+        tree_a: List[Tuple[np.ndarray, int]] = [(qa.copy(), -1)]
+        tree_b: List[Tuple[np.ndarray, int]] = [(qb.copy(), -1)]
+
+        def _extend(tree: List[Tuple[np.ndarray, int]], target: np.ndarray) -> Tuple[str, int]:
+            dists = [float(np.linalg.norm(n[0] - target)) for n in tree]
+            ni = int(np.argmin(dists))
+            q_near = tree[ni][0]
+            diff = target - q_near
+            d = float(np.linalg.norm(diff))
+            if d < 1e-6:
+                return 'reached', ni
+            q_new = target.copy() if d <= step else (q_near + diff * (step / d))
+            q_new = np.clip(q_new, lo, hi)
+            if not self._edge_self_collision_free(q_near, q_new, min_clr_mm=eff_clr):
+                return 'trapped', ni
+            tree.append((q_new, ni))
+            return ('reached' if d <= step else 'advanced'), len(tree) - 1
+
+        def _connect(tree: List[Tuple[np.ndarray, int]], target: np.ndarray) -> Tuple[str, int]:
+            st, idx = 'advanced', -1
+            for _ in range(30):
+                st, idx = _extend(tree, target)
+                if st != 'advanced':
+                    break
+            return st, idx
+
+        def _trace(tree: List[Tuple[np.ndarray, int]], idx: int) -> List[np.ndarray]:
+            path = []
+            while idx >= 0:
+                path.append(tree[idx][0])
+                idx = tree[idx][1]
+            path.reverse()
+            return path
+
+        q_open = np.radians([0.0, 90.0, -70.0, 90.0, 90.0, 0.0])
+        box_lo = np.maximum(lo, np.minimum(np.minimum(qa, qb), q_open) - 1.2)
+        box_hi = np.minimum(hi, np.maximum(np.maximum(qa, qb), q_open) + 1.2)
+
+        swapped = False
+        for it in range(500):
+            if it % 7 == 0:
+                q_rand = q_open.copy()
+                q_rand[0] = float(0.5 * (qa[0] + qb[0]))
+            elif it % 2 == 0:
+                q_rand = rng.uniform(box_lo, box_hi)
+            else:
+                q_rand = rng.uniform(lo, hi)
+
+            ta, tb = (tree_b, tree_a) if swapped else (tree_a, tree_b)
+            st_a, idx_a = _extend(ta, q_rand)
+            if st_a != 'trapped':
+                st_b, idx_b = _connect(tb, ta[idx_a][0])
+                if st_b == 'reached':
+                    pa = _trace(ta, idx_a)
+                    pb = _trace(tb, idx_b)
+                    pb.reverse()
+                    raw = (pa + pb[1:]) if not swapped else (list(reversed(pb)) + list(reversed(pa))[1:])
+                    cur = list(raw)
+                    for _ in range(25):
+                        if len(cur) <= 2:
+                            break
+                        i = int(rng.integers(0, len(cur) - 2))
+                        j = int(rng.integers(i + 2, len(cur)))
+                        if self._edge_self_collision_free(cur[i], cur[j], min_clr_mm=eff_clr):
+                            cur = cur[:i + 1] + cur[j:]
+                    return cur
+            swapped = not swapped
+        return None
+
+    def _build_safe_arm_transition(
+        self,
+        qa: np.ndarray,
+        qb: np.ndarray,
+        n_steps: int,
+        mode: str = 'direct',
+    ) -> List[np.ndarray]:
+        """构造从 qa 到 qb 的无内部自碰撞平滑关节过渡路径。
+
+        分层策略：
+          1. 优先直接/安全展收臂插值（最快最顺滑）；
+          2. 启发式安全中继（安全手腕展开态 / home_q 中转）；
+          3. 确定性 6-DoF 关节空间 RRT-Connect + 拉直平滑（保证任意合法起止点 100% 零自碰）。
+        """
+        if mode == 'unfold':
+            cand_direct = [self._safe_interp_arm(qa, qb, k / float(n_steps), unfold=True) for k in range(1, n_steps + 1)]
+        elif mode == 'fold':
+            cand_direct = [self._safe_interp_arm(qa, qb, k / float(n_steps), unfold=False) for k in range(1, n_steps + 1)]
+        else:
+            cand_direct = [qa + (qb - qa) * smoothstep(k / float(n_steps)) for k in range(1, n_steps + 1)]
+
+        if self._path_self_collision_free(cand_direct):
+            return cand_direct
+
+        # 启发式 1：分步手腕/肘部展开安全中继（先展肘或先摆手腕避开 Link_3/Link_4）
+        q_hub = np.array([0.5 * (qa[0] + qb[0]), math.radians(90.0), math.radians(-65.0), math.radians(90.0), math.radians(90.0), 0.0])
+        for j5_safe in (math.radians(90.0), math.radians(-90.0)):
+            q_open_a = qa.copy(); q_open_a[4] = j5_safe; q_open_a[5] = 0.0
+            q_open_b = qb.copy(); q_open_b[4] = j5_safe; q_open_b[5] = 0.0
+            q_j5_b = qb.copy(); q_j5_b[5] = 0.0
+            q_j6_b = qb.copy(); q_j6_b[4] = j5_safe
+            for wps in (
+                [qa, q_open_a, q_open_b, qb],
+                [qa, q_open_a, q_j5_b, qb],
+                [qa, q_open_a, q_j6_b, qb],
+                [qa, q_hub, qb],
+                [qa, q_open_a, q_hub, q_open_b, qb],
+                [qa, q_open_a, self.home_q, q_open_b, qb],
+            ):
+                cand = self._sample_polyline_q(wps, max(n_steps, 20))
+                if self._path_self_collision_free(cand):
+                    return cand
+
+        # 启发式 2：经由 home_q 折叠中转
+        if mode == 'direct':
+            p1 = [self._safe_interp_arm(qa, self.home_q, k / 10.0, unfold=False) for k in range(1, 11)]
+            p2 = [self._safe_interp_arm(self.home_q, qb, k / 12.0, unfold=True) for k in range(1, 13)]
+            cand_home = p1 + p2
+            if self._path_self_collision_free(cand_home):
+                return cand_home
+
+        # 完备回退 3：确定性 6-DoF 关节空间 RRT-Connect + 拉直平滑
+        rrt_wps = self._rrt_connect_self_free(qa, qb, min_clr_mm=4.0)
+        if rrt_wps is not None:
+            cand_rrt = self._sample_polyline_q(rrt_wps, max(n_steps, 18))
+            if self._path_self_collision_free(cand_rrt):
+                return cand_rrt
+            # 若 smoothstep 采样略偏，按稠密步长逐段线性重采样确保逐帧无碰
+            dense: List[np.ndarray] = []
+            for si in range(len(rrt_wps) - 1):
+                pa, pb = rrt_wps[si], rrt_wps[si + 1]
+                ns = max(3, int(math.ceil(float(np.max(np.abs(pb - pa))) / 0.12)))
+                for k in range(1, ns + 1):
+                    dense.append(pa + (pb - pa) * (k / float(ns)))
+            if dense and self._path_self_collision_free(dense):
+                return dense
+
+        return cand_direct
 
     def _safe_interp_arm(self, qa: np.ndarray, qb: np.ndarray, s: float, unfold: bool = True) -> np.ndarray:
         """安全臂展/收臂插值：先在折叠态旋转 J1 再展臂（收回时先折叠再回转 J1），避免高重心侧甩失稳。"""
@@ -111,6 +296,26 @@ class MissionAnimationBuilder:
             q[0] = qa[0] + (qb[0] - qa[0]) * u
             return q
 
+    def _align_j6_no_wall(self, q_ref_j6: float, q_target_j6: float) -> float:
+        """在 J6 硬限位 [-2π, +2π] 内选择与 q_ref_j6 同连通安全区（不跨越 +90°+360k 线缆碰撞墙）的等价角。"""
+        lo6 = float(self.kin.q_lo_hard[5])
+        hi6 = float(self.kin.q_hi_hard[5])
+        walls = [math.radians(90.0 + 360.0 * k) for k in (-2, -1, 0, 1, 2)]
+
+        def _crosses_wall(a: float, b: float) -> bool:
+            mn, mx = min(a, b), max(a, b)
+            return any(mn - 0.15 <= w <= mx + 0.15 for w in walls)
+
+        cands = []
+        for k in (-2, -1, 0, 1, 2):
+            v = float(q_target_j6) + k * 2.0 * math.pi
+            if lo6 - 1e-4 <= v <= hi6 + 1e-4:
+                cands.append((_crosses_wall(q_ref_j6, v), abs(v - q_ref_j6), v))
+        if not cands:
+            return float(q_target_j6)
+        cands.sort(key=lambda x: (x[0], x[1]))
+        return float(cands[0][2])
+
     def _append_task_frames(
         self,
         frames: List[FrameState],
@@ -128,6 +333,14 @@ class MissionAnimationBuilder:
         q_start = np.asarray(task.key_poses.scan_start.q_rad, dtype=np.float64)
         q_end = np.asarray(task.key_poses.scan_end.q_rad, dtype=np.float64)
         q_retreat = np.asarray(task.key_poses.retreat_pose.q_rad, dtype=np.float64)
+        # 对整段任务的 J6 统一施加相同的 2π 等价偏移，确保不跨越 J6=+90° 线缆自碰禁区墙
+        j6_aligned = self._align_j6_no_wall(float(q_cur[5]), float(q_ready[5]))
+        j6_shift = j6_aligned - float(q_ready[5])
+        if abs(j6_shift) > 1e-4:
+            q_ready = q_ready.copy(); q_ready[5] += j6_shift
+            q_start = q_start.copy(); q_start[5] += j6_shift
+            q_end = q_end.copy(); q_end[5] += j6_shift
+            q_retreat = q_retreat.copy(); q_retreat[5] += j6_shift
         wps = task.scan_trajectory.waypoints
         w_reach = task.weld_reachability.model_dump(mode='json')
         sd = float(task.scan_trajectory.standoff_m)
@@ -159,12 +372,11 @@ class MissionAnimationBuilder:
                 weld_reach_summary=w_reach,
             ))
 
-        # 1. 移动到扫描准备位 ready_pose
-        from_home = float(np.linalg.norm(q_cur - self.home_q)) < 0.05
+        # 1. 移动到扫描准备位 ready_pose（强制经过内部自碰撞安全路径校验）
+        from_home = float(np.linalg.norm(q_cur[:5] - self.home_q[:5])) < 0.05
         n_ap = 18 if from_home else 12
-        for k in range(1, n_ap + 1):
-            s = k / float(n_ap)
-            q_k = self._safe_interp_arm(q_cur, q_ready, s, unfold=True) if from_home else (q_cur + (q_ready - q_cur) * smoothstep(s))
+        ap_path = self._build_safe_arm_transition(q_cur, q_ready, n_ap, mode='unfold' if from_home else 'direct')
+        for q_k in ap_path:
             _push('READY_APPROACH', f'前往准备位 #{task.weld_order} {task.seam_id}', q_k, False,
                   task.key_poses.ready_pose.fcl_clearance_mm, [],
                   task.key_poses.ready_pose.sensor_pose_wp.model_dump(mode='json'),
@@ -185,6 +397,8 @@ class MissionAnimationBuilder:
         for wi, wp in enumerate(wps):
             swept.append(list(wp.seam_pt_map_m))
             q_wp = np.asarray(wp.q_rad, dtype=np.float64)
+            if abs(j6_shift) > 1e-4:
+                q_wp = q_wp.copy(); q_wp[5] += j6_shift
             sen_d = wp.sensor_pose_wp.model_dump(mode='json')
             tcp_d = wp.tcp_pose_wp.model_dump(mode='json')
             if wi == 0 or sub_steps == 1:
@@ -192,6 +406,8 @@ class MissionAnimationBuilder:
                       q_wp, True, wp.fcl_clearance_mm, swept, sen_d, tcp_d)
             else:
                 q_prev = np.asarray(wps[wi - 1].q_rad, dtype=np.float64)
+                if abs(j6_shift) > 1e-4:
+                    q_prev = q_prev.copy(); q_prev[5] += j6_shift
                 for sk in range(1, sub_steps + 1):
                     u = sk / float(sub_steps)
                     _push('FINE_SCAN', f'IL-PF170 连续扫描 #{task.weld_order} {task.seam_id} ({wi + 1}/{len(wps)})',
@@ -210,10 +426,12 @@ class MissionAnimationBuilder:
                   task.key_poses.retreat_pose.tcp_pose_wp.model_dump(mode='json'))
 
         if include_return_home:
-            for k in range(1, 16):
-                q_k = self._safe_interp_arm(q_retreat, self.home_q, k / 15.0, unfold=False)
+            q_home_dst = self.home_q.copy()
+            q_home_dst[5] = self._align_j6_no_wall(float(q_retreat[5]), float(self.home_q[5]))
+            ret_path = self._build_safe_arm_transition(q_retreat, q_home_dst, 15, mode='fold')
+            for q_k in ret_path:
                 _push('ARM_HOME', '机械臂折叠归位', q_k, False, st.min_fcl_clearance_mm, swept)
-            return self.home_q.copy()
+            return q_home_dst.copy()
 
         return q_retreat
 

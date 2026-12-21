@@ -16,9 +16,11 @@ import os
 import numpy as np
 import pytest
 
+from core.collision import SelfCollisionChecker
 from core.config_loader import APP_ROOT, load_app_config, resolve_app_path
 from core.kinematics_zu7 import Zu7Kinematics
 from core.pipeline import reorder_existing_plan, run_mission_pipeline
+from core.torch_sensor import BentTorchSensorModel
 from core.transforms import wp_pt_to_map
 from shared.config_models import ReplanRequest, SeamOrderUpdateRequest
 from shared.enums import PlannerQuality, UNREACHABLE_REASON_ORDER
@@ -36,6 +38,8 @@ def _load_baseline_plan() -> MissionPlan:
 def test_baseline_mission_plan_all_hard_gates():
     cfg = load_app_config()
     kin = Zu7Kinematics.from_config(cfg)
+    torch_g = BentTorchSensorModel(cfg, kin)
+    self_chk = SelfCollisionChecker(cfg, kin, torch_g)
     plan = _load_baseline_plan()
     v = plan.metadata.verification
 
@@ -68,16 +72,18 @@ def test_baseline_mission_plan_all_hard_gates():
             assert task.weld_reachability.reachable is True
             assert task.weld_reachability.min_fcl_clearance_mm >= 4.0
 
-            # 检查 4 个标准扫描关键点位均在关节硬限位内且无碰
+            # 检查 4 个标准扫描关键点位均在关节硬限位内、无外部碰撞且无内部自碰撞
             for kname in ('ready_pose', 'scan_start', 'scan_end', 'retreat_pose'):
                 kp = getattr(task.key_poses, kname)
                 assert kin.within_hard_limits(kp.q_rad), f'{task.task_id}.{kname} 越限'
                 assert kp.fcl_clearance_mm >= 4.0
+                s_hit, s_mm, s_pair = self_chk.check_q(kp.q_rad, min_clr_mm=4.0, is_scan=True)
+                assert not s_hit, f'{task.task_id}.{kname} 发生内部自碰: {s_pair} ({s_mm}mm)'
                 # 核验 workpiece_frame -> map 坐标一致性
                 p_back = wp_pt_to_map(T_map_wp, kp.sensor_pose_wp.xyz_m)
                 assert float(np.linalg.norm(p_back - np.asarray(kp.sensor_pose_map.xyz_m))) < 1e-4
 
-            # 检查等弧长 10 mm 采样与 FOV 覆盖
+            # 检查等弧长 10 mm 采样与 FOV 覆盖及零内部自碰
             traj = task.scan_trajectory
             assert abs(traj.step_arc_m - 0.010) < 1e-6
             assert traj.num_waypoints == len(traj.waypoints) >= 2
@@ -90,6 +96,17 @@ def test_baseline_mission_plan_all_hard_gates():
                 assert kin.within_hard_limits(w.q_rad)
                 assert w.fcl_clearance_mm >= 4.0
                 assert w.fov_visible is True
+                s_hit, s_mm, s_pair = self_chk.check_q(w.q_rad, min_clr_mm=4.0, is_scan=True)
+                assert not s_hit, f'{task.task_id} 扫描路点发生内部自碰: {s_pair} ({s_mm}mm)'
+
+    # 检查全流程回放动画（含展臂、站内切缝与折叠收臂过渡）逐帧零内部自碰
+    from client_qt.animation_engine import MissionAnimationBuilder
+    anim = MissionAnimationBuilder(cfg, plan)
+    all_frames = anim.build_full_mission_frames()
+    assert len(all_frames) > 0
+    for fr in all_frames:
+        s_hit, s_mm, s_pair = self_chk.check_q(fr.q_arm, min_clr_mm=4.0, is_scan=True)
+        assert not s_hit, f'动画帧 #{fr.frame_idx} ({fr.station_id}/{fr.phase}) 发生内部自碰: {s_pair} ({s_mm}mm)'
 
 
 def test_instant_seam_order_resequencing():
@@ -126,3 +143,13 @@ def test_single_workpiece_fast_replan_end_to_end():
     assert plan.metadata.verification['all_gates_passed'] is True
     assert len(plan.weld_stations) >= 1
     assert len(plan.reachability_audit) >= 1
+    kin = Zu7Kinematics.from_config(cfg)
+    self_chk = SelfCollisionChecker(cfg, kin, BentTorchSensorModel(cfg, kin))
+    for st in plan.weld_stations:
+        for t in st.scan_tasks:
+            for kname in ('ready_pose', 'scan_start', 'scan_end', 'retreat_pose'):
+                s_hit, s_mm, s_pair = self_chk.check_q(getattr(t.key_poses, kname).q_rad, min_clr_mm=4.0, is_scan=True)
+                assert not s_hit, f'{t.task_id}.{kname} 自碰: {s_pair} ({s_mm}mm)'
+            for w in t.scan_trajectory.waypoints:
+                s_hit, s_mm, s_pair = self_chk.check_q(w.q_rad, min_clr_mm=4.0, is_scan=True)
+                assert not s_hit, f'{t.task_id} 扫描路点自碰: {s_pair} ({s_mm}mm)'

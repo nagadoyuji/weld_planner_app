@@ -316,6 +316,13 @@ def plan_segment_scan_trajectory(
                         continue
                 else:
                     step_val = 0.0
+                    # 首帧将 J6 优先归并到与 home_q[5]=0° 同侧连通区间（避开 +90° 线缆自碰禁区墙）
+                    if q_sol[5] > math.radians(90.0) and (q_sol[5] - 2.0 * math.pi) >= kin.q_lo[5]:
+                        q_sol = q_sol.copy()
+                        q_sol[5] -= 2.0 * math.pi
+                    elif q_sol[5] < math.radians(-270.0) and (q_sol[5] + 2.0 * math.pi) <= kin.q_hi[5]:
+                        q_sol = q_sol.copy()
+                        q_sol[5] += 2.0 * math.pi
 
                 if not kin.within_soft_limits(q_sol):
                     continue

@@ -63,7 +63,7 @@ def run_preflight_verification(cfg: Dict[str, Any]) -> Dict[str, Any]:
     arm_rpy = cfg['robot']['dog_to_arm_rpy_rad']
     base_off = cfg['arm_model']['kinematics'].get('base_offset_m', [0.0, 0.0, 0.0])
     T_base, T_link0, _, _, _, legs, poly = make_station_transforms((0.0, 0.0, 0.0), 'stand', arm_xyz, arm_rpy, base_off)
-    rep_home = aud.audit_pose(T_link0, T_base, home_q, check_fov=False, dog_only=True)
+    rep_home = aud.audit_pose(T_link0, T_base, home_q, check_fov=False, is_scan=True, dog_only=True)
     dm, dp = com_eval.precompute_dog(T_base, legs)
     com_home = com_eval.evaluate(com_eval.compute_com(dm, dp, T_link0, kin.fk_links(home_q)), (0.0, 0.0, 0.0), poly, phase='static')
 

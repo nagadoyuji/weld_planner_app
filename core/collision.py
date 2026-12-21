@@ -178,12 +178,217 @@ def _point_to_box_dist_m(p: np.ndarray, c: np.ndarray, half: np.ndarray) -> floa
 def _capsule_to_box_approx_m(p0: np.ndarray, p1: np.ndarray, r: float, c: np.ndarray, half: np.ndarray) -> float:
     """无 FCL 时的精确线段抽样到 AABB 最小间隙估计（m）。"""
     best = 1e9
-    for t in (0.0, 0.25, 0.5, 0.75, 1.0):
+    for t in (0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0):
         pt = p0 * (1.0 - t) + p1 * t
         d = _point_to_box_dist_m(pt, c, half) - r
         if d < best:
             best = d
     return best
+
+
+def _segment_segment_dist_m(p0: np.ndarray, p1: np.ndarray, q0: np.ndarray, q1: np.ndarray) -> float:
+    """精确解析计算 3D 两条线段 [p0, p1] 与 [q0, q1] 之间的最短欧氏距离（m）。"""
+    u = p1 - p0
+    v = q1 - q0
+    w = p0 - q0
+    a = float(np.dot(u, u))
+    b = float(np.dot(u, v))
+    c = float(np.dot(v, v))
+    d = float(np.dot(u, w))
+    e = float(np.dot(v, w))
+    D = a * c - b * b
+    eps = 1e-12
+
+    if a <= eps and c <= eps:
+        return float(np.linalg.norm(w))
+    if a <= eps:
+        t = max(0.0, min(1.0, e / c))
+        return float(np.linalg.norm(p0 - (q0 + t * v)))
+    if c <= eps:
+        s = max(0.0, min(1.0, -d / a))
+        return float(np.linalg.norm((p0 + s * u) - q0))
+
+    if D < eps:
+        sN, sD = 0.0, 1.0
+        tN, tD = e, c
+    else:
+        sN = b * e - c * d
+        tN = a * e - b * d
+        sD = D
+        tD = D
+        if sN < 0.0:
+            sN = 0.0
+            tN = e
+            tD = c
+        elif sN > sD:
+            sN = sD
+            tN = e + b
+            tD = c
+
+    if tN < 0.0:
+        tN = 0.0
+        if -d < 0.0:
+            sN = 0.0
+        elif -d > a:
+            sN = sD
+        else:
+            sN = -d
+            sD = a
+    elif tN > tD:
+        tN = tD
+        if (-d + b) < 0.0:
+            sN = 0.0
+        elif (-d + b) > a:
+            sN = sD
+        else:
+            sN = -d + b
+            sD = a
+
+    sc = 0.0 if abs(sN) < eps else (sN / sD)
+    tc = 0.0 if abs(tN) < eps else (tN / tD)
+    diff = w + sc * u - tc * v
+    return float(np.linalg.norm(diff))
+
+
+def build_self_collision_pairs(arm_capsules: Sequence[Tuple[Any, ...]], sensor_enabled: bool = True) -> List[Tuple[str, str]]:
+    """构造运动链内部全部非相邻自碰撞检测对（末端焊枪/相机 ↔ 机械臂连杆，及臂非相邻连杆）。
+
+    设计依据：
+      - 末端工具固定在 Link_6 法兰上，其中 flange_plate 与 ext_bracket_clamp 直接贴合 Link_6；
+        其余末端部件（尤其向后反伸 125 mm 的 wire_cable 与外挂凸侧的 sensor_box/sensor_bracket）
+        均需对 Link_1 ~ Link_6 全检；ext_bracket_clamp 对 Link_1 ~ Link_5 全检；
+      - 机械臂自身仅检查关节间隔 >= 2 的非相邻连杆（避免跳过连接轴承的合法接触误报）。
+    """
+    arm_by_idx: Dict[int, List[str]] = {}
+    for cap in arm_capsules:
+        cname, lname = cap[0], cap[1]
+        try:
+            idx = int(str(lname).split('_')[-1])
+        except ValueError:
+            idx = 0
+        arm_by_idx.setdefault(idx, []).append(cname)
+
+    tool_vs_1to5 = ['torch_nozzle', 'neck_arc_1', 'neck_arc_2', 'wire_cable', 'collision_sensor', 'ext_bracket_clamp']
+    tool_vs_6 = ['torch_nozzle', 'neck_arc_1', 'neck_arc_2', 'wire_cable', 'collision_sensor']
+    if sensor_enabled:
+        tool_vs_1to5.extend(['sensor_bracket', 'sensor_box'])
+        tool_vs_6.extend(['sensor_bracket', 'sensor_box'])
+
+    pairs: List[Tuple[str, str]] = []
+    # 1. 优先排列最易干涉的对（wire_cable / sensor_box ↔ Link_3/Link_4/Link_2），加速 early_stop
+    priority_arm_order = (4, 3, 2, 5, 1)
+    for tname in tool_vs_1to5:
+        for li in priority_arm_order:
+            for aname in arm_by_idx.get(li, []):
+                pairs.append((tname, aname))
+    for tname in tool_vs_6:
+        for aname in arm_by_idx.get(6, []):
+            pairs.append((tname, aname))
+
+    # 2. 机械臂自身非相邻连杆自碰（|i - j| >= 2）
+    idxs = sorted(arm_by_idx.keys())
+    for i_pos, li in enumerate(idxs):
+        for lj in idxs[i_pos + 1:]:
+            if abs(lj - li) < 2:
+                continue
+            for ai in arm_by_idx[li]:
+                for aj in arm_by_idx[lj]:
+                    pairs.append((ai, aj))
+    return pairs
+
+
+class SelfCollisionChecker:
+    """轻量零网格加载的「机械臂 + 焊枪 + 相机」内部自碰撞精确检测器（供规划与动画过渡共用）。"""
+
+    def __init__(self, cfg: Dict[str, Any], kin: Zu7Kinematics, torch_g: BentTorchSensorModel):
+        self.kin = kin
+        self.torch_g = torch_g
+        self.min_clr_mm = float(cfg['collision']['min_fcl_clearance_mm'])
+        self.arm_capsules = [
+            (
+                cap['name'],
+                cap['link'],
+                np.asarray(cap['p0'], dtype=np.float64),
+                np.asarray(cap['p1'], dtype=np.float64),
+                float(cap['radius_m']),
+            )
+            for cap in cfg['arm_model']['collision_capsules']
+        ]
+        self.self_pairs = build_self_collision_pairs(self.arm_capsules, sensor_enabled=torch_g.sensor_enabled)
+
+    def check_q(
+        self,
+        q_arm: Sequence[float],
+        min_clr_mm: Optional[float] = None,
+        is_scan: bool = True,
+        early_stop: bool = False,
+    ) -> Tuple[bool, float, Tuple[str, str]]:
+        """检测给定 6 轴关节角是否存在任何内部自碰撞，返回 (collision, min_clearance_mm, min_pair)。"""
+        gate_mm = self.min_clr_mm if min_clr_mm is None else float(min_clr_mm)
+        links = self.kin.fk_links(q_arm)
+        T6 = links['Link_6']
+        R6, p6 = T6[:3, :3], T6[:3, 3]
+        asm = self.torch_g
+
+        Tc = T6 @ asm.T_6_clutch
+        Rc, pc = Tc[:3, :3], Tc[:3, 3]
+        Tn = T6 @ asm.T_6_noz
+        Rn, pn = Tn[:3, :3], Tn[:3, 3]
+        Ts = T6 @ asm.T_6_sensor_box
+        Ts_inv = inv_T(Ts)
+        sbox_half = 0.5 * asm.sensor_box
+        sbox_br = float(np.linalg.norm(sbox_half))
+
+        def f6(v: Sequence[float]) -> np.ndarray:
+            return R6 @ np.asarray(v, dtype=np.float64) + p6
+
+        noz_end = max(
+            asm.exit_l + 0.010,
+            (asm.noz_total - asm.stick_l - asm.noz_r) if is_scan else (asm.noz_total - asm.tip_exempt),
+        )
+        caps: Dict[str, Tuple[np.ndarray, np.ndarray, float, np.ndarray, float]] = {}
+
+        def _add_cap(nm: str, a: np.ndarray, b: np.ndarray, r: float) -> None:
+            mid = 0.5 * (a + b)
+            br = 0.5 * float(np.linalg.norm(b - a)) + float(r)
+            caps[nm] = (a, b, float(r), mid, br)
+
+        _add_cap('torch_nozzle', pn, pn + Rn @ np.array([0.0, 0.0, noz_end]), asm.noz_r)
+        _add_cap('neck_arc_2', pc + Rc @ asm.arc_mid_in_clutch, pc + Rc @ asm.arc_end_in_clutch, asm.neck_r)
+        _add_cap('neck_arc_1', pc, pc + Rc @ asm.arc_mid_in_clutch, asm.neck_r)
+        _add_cap('wire_cable', f6(asm.cable_p0), f6(asm.cable_p1), asm.cable_r)
+        _add_cap('collision_sensor', f6((asm.off_x, 0.0, asm.clutch_front_z - asm.clutch_len)), pc, asm.clutch_r)
+        _add_cap('ext_bracket_clamp', f6((asm.off_x, 0.0, 0.022)), f6((asm.off_x, 0.0, asm.brk_z + 0.015)), 0.026)
+        if asm.sensor_enabled:
+            _add_cap('sensor_bracket', pc + Rc @ asm.arc_mid_in_clutch, Ts[:3, 3], asm.bracket_r)
+        for cname, lname, p0l, p1l, rad in self.arm_capsules:
+            Tl = links[lname]
+            _add_cap(cname, Tl[:3, :3] @ p0l + Tl[:3, 3], Tl[:3, :3] @ p1l + Tl[:3, 3], rad)
+
+        min_mm = 1e9
+        min_pair = ('none', 'none')
+        for na, nb in self.self_pairs:
+            if na == 'sensor_box' or nb == 'sensor_box':
+                other = nb if na == 'sensor_box' else na
+                p0, p1, rad, mid, br = caps[other]
+                if float(np.linalg.norm(Ts[:3, 3] - mid)) - (sbox_br + br) > min(min_mm, gate_mm + 5.0) * 1e-3 and early_stop:
+                    continue
+                p0_loc = Ts_inv[:3, :3] @ p0 + Ts_inv[:3, 3]
+                p1_loc = Ts_inv[:3, :3] @ p1 + Ts_inv[:3, 3]
+                d_mm = _capsule_to_box_approx_m(p0_loc, p1_loc, rad, np.zeros(3), sbox_half) * 1000.0
+            else:
+                a0, a1, ra, ma, bra = caps[na]
+                b0, b1, rb, mb, brb = caps[nb]
+                if float(np.linalg.norm(ma - mb)) - (bra + brb) > min(min_mm, gate_mm + 5.0) * 1e-3 and early_stop:
+                    continue
+                d_mm = (_segment_segment_dist_m(a0, a1, b0, b1) - (ra + rb)) * 1000.0
+
+            if d_mm < min_mm:
+                min_mm = d_mm
+                min_pair = (na, nb)
+            if early_stop and d_mm < gate_mm:
+                return True, round(float(d_mm), 3), min_pair
+        return bool(min_mm < gate_mm), round(float(min_mm), 3), min_pair
 
 
 class ComponentCollisionAuditor:
@@ -281,7 +486,7 @@ class ComponentCollisionAuditor:
                 surf_pts, _ = trimesh.sample.sample_surface(self.combined_mesh_map, 30000, seed=42)
                 self._kdtree_pts = cKDTree(np.vstack([self.combined_mesh_map.vertices, surf_pts]))
 
-        # 2. 解析 Zu7 8 个连杆胶囊配置（零硬编码）
+        # 2. 解析 Zu7 8 个连杆胶囊配置（零硬编码）并预构建内部自碰撞检测对
         self.arm_capsules = []
         for cap in cfg['arm_model']['collision_capsules']:
             self.arm_capsules.append((
@@ -292,6 +497,7 @@ class ComponentCollisionAuditor:
                 float(cap['radius_m']),
                 bool(cap.get('check_dog', True)),
             ))
+        self.self_pairs = build_self_collision_pairs(self.arm_capsules, sensor_enabled=torch_g.sensor_enabled)
 
         # 3. 机器狗机身 FCL 盒与门禁参数
         self.dog_box_sz = np.asarray(cfg['robot']['dog_body_box_size_m'], dtype=np.float64)
@@ -512,27 +718,64 @@ class ComponentCollisionAuditor:
                 fcl.Transform(T_dog_box[:3, :3], T_dog_box[:3, 3]),
             )
             parts: List[Tuple[str, Any, bool, np.ndarray, float]] = []
+            parts_by_name: Dict[str, Tuple[Any, np.ndarray, float]] = {}
             for pname, p0, p1, rad, chk_dog in caps_spec:
                 Rc, mid, L = capsule_transform(p0, p1)
-                parts.append((
-                    pname,
-                    fcl.CollisionObject(fcl.Capsule(float(rad), float(L)), fcl.Transform(Rc, mid)),
-                    chk_dog,
-                    mid,
-                    0.5 * L + float(rad),
-                ))
+                obj = fcl.CollisionObject(fcl.Capsule(float(rad), float(L)), fcl.Transform(Rc, mid))
+                br = 0.5 * L + float(rad)
+                parts.append((pname, obj, chk_dog, mid, br))
+                parts_by_name[pname] = (obj, mid, br)
             if asm.sensor_enabled:
                 bs = asm.sensor_box
-                parts.append((
-                    'sensor_box',
-                    fcl.CollisionObject(
-                        fcl.Box(float(bs[0]), float(bs[1]), float(bs[2])),
-                        fcl.Transform(T_map_sbox[:3, :3], T_map_sbox[:3, 3]),
-                    ),
-                    True,
-                    T_map_sbox[:3, 3],
-                    0.5 * float(np.linalg.norm(bs)),
-                ))
+                sobj = fcl.CollisionObject(
+                    fcl.Box(float(bs[0]), float(bs[1]), float(bs[2])),
+                    fcl.Transform(T_map_sbox[:3, :3], T_map_sbox[:3, 3]),
+                )
+                sbr = 0.5 * float(np.linalg.norm(bs))
+                parts.append(('sensor_box', sobj, True, T_map_sbox[:3, 3], sbr))
+                parts_by_name['sensor_box'] = (sobj, T_map_sbox[:3, 3], sbr)
+
+            # 2a. 内部自碰撞精确 FCL 检查（焊枪/相机 ↔ 机械臂连杆，以及机械臂非相邻连杆；无条件开启）
+            self_prune_m = (
+                (early_stop_mm * 1e-3 + 0.002)
+                if early_stop_mm is not None
+                else None
+            )
+            for na, nb in self.self_pairs:
+                ea = parts_by_name.get(na)
+                eb = parts_by_name.get(nb)
+                if ea is None or eb is None:
+                    continue
+                obja, ma, bra = ea
+                objb, mb, brb = eb
+                # 包围球快速下界剪枝（仅在确知间距大于门禁或当前最小间隙时跳过）
+                lb_m = float(np.linalg.norm(ma - mb)) - (bra + brb)
+                if self_prune_m is not None and lb_m > self_prune_m:
+                    continue
+                if self_prune_m is None and lb_m * 1000.0 >= min_clr_mm:
+                    continue
+                cres = fcl.CollisionResult()
+                if fcl.collide(obja, objb, self.col_req, cres) > 0:
+                    return {
+                        'min_clearance_mm': -1.0,
+                        'min_pair': (na, nb),
+                        'collision': True,
+                        'fov_visible': False,
+                        'fov_blocked_rays': -1,
+                    }
+                dres = fcl.DistanceResult()
+                d_mm = float(fcl.distance(obja, objb, self.dist_req, dres)) * 1000.0
+                if d_mm < min_clr_mm:
+                    min_clr_mm = d_mm
+                    min_pair = (na, nb)
+                if early_stop_mm is not None and d_mm < early_stop_mm:
+                    return {
+                        'min_clearance_mm': round(d_mm, 3),
+                        'min_pair': (na, nb),
+                        'collision': True,
+                        'fov_visible': False,
+                        'fov_blocked_rays': -1,
+                    }
 
             esdf_lb = None
             if use_esdf_skip and (not dog_only) and self.esdf is not None:
@@ -574,7 +817,40 @@ class ComponentCollisionAuditor:
                             'fov_blocked_rays': -1,
                         }
         else:
-            # 裸 Windows 无 python-fcl 时的精确几何回退（逐部件采样 -> 盒体 + trimesh BVH）
+            # 裸 Windows 无 python-fcl 时的精确几何回退：先检内部自碰（解析胶囊-胶囊/OBB），再检外部障碍
+            caps_map: Dict[str, Tuple[np.ndarray, np.ndarray, float, np.ndarray, float]] = {}
+            for pname, p0, p1, rad, _ in caps_spec:
+                mid = 0.5 * (p0 + p1)
+                br = 0.5 * float(np.linalg.norm(p1 - p0)) + float(rad)
+                caps_map[pname] = (p0, p1, float(rad), mid, br)
+            Ts_inv = inv_T(T_map_sbox)
+            sbox_half = 0.5 * asm.sensor_box
+            sbox_br = float(np.linalg.norm(sbox_half))
+
+            for na, nb in self.self_pairs:
+                if na == 'sensor_box' or nb == 'sensor_box':
+                    other = nb if na == 'sensor_box' else na
+                    if other not in caps_map:
+                        continue
+                    p0, p1, rad, mid, br = caps_map[other]
+                    if early_stop_mm is not None and float(np.linalg.norm(T_map_sbox[:3, 3] - mid)) - (sbox_br + br) > (early_stop_mm * 1e-3 + 0.002):
+                        continue
+                    p0_l = Ts_inv[:3, :3] @ p0 + Ts_inv[:3, 3]
+                    p1_l = Ts_inv[:3, :3] @ p1 + Ts_inv[:3, 3]
+                    d_mm = _capsule_to_box_approx_m(p0_l, p1_l, rad, np.zeros(3), sbox_half) * 1000.0
+                else:
+                    if na not in caps_map or nb not in caps_map:
+                        continue
+                    a0, a1, ra, ma, bra = caps_map[na]
+                    b0, b1, rb, mb, brb = caps_map[nb]
+                    if early_stop_mm is not None and float(np.linalg.norm(ma - mb)) - (bra + brb) > (early_stop_mm * 1e-3 + 0.002):
+                        continue
+                    d_mm = (_segment_segment_dist_m(a0, a1, b0, b1) - (ra + rb)) * 1000.0
+                if d_mm < min_clr_mm:
+                    min_clr_mm, min_pair = d_mm, (na, nb)
+                if early_stop_mm is not None and d_mm < early_stop_mm:
+                    return {'min_clearance_mm': round(d_mm, 3), 'min_pair': min_pair, 'collision': True, 'fov_visible': False, 'fov_blocked_rays': -1}
+
             T_dog_inv = inv_T(T_dog_box)
             dog_half = 0.5 * self.dog_box_sz
             all_check = list(caps_spec)

@@ -118,7 +118,7 @@ planner:
       stand:       [0.52, 0.66, 0.82]
     candidate_dedup_xy_m: 0.07
     candidate_dedup_yaw_rad: 0.18
-    workers: 6                            # 多进程并行核数（兼顾速度与内存占用，自动裁剪至 CPU 逻辑核数）
+    workers: 4                            # spawn 多进程并行核数（兼顾速度与内存稳健性，自动裁剪至 CPU 核数）
     astar_resolution_m: 0.10              # 2D 避障 A* 栅格分辨率（m）
   # 快速对比档（用于 Qt 客户端现场调参重算快速评估覆盖率趋势，保留全 5 档站姿与 100% 精确门禁）
   fast_preview:
