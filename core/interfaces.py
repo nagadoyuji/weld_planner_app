@@ -55,18 +55,12 @@ class ProcessRuleResolver(ABC):
 
 
 class WeldTrajectorySolverSlot(ABC):
-    """实机焊接轨迹求解预留插槽。
-
-    业务边界：
-      - MVP v0.1 仅实现 evaluate_weld_reachability()，输出焊接可达性结论与安全裕度，
-        严禁对外导出实机焊接执行轨迹（具体施焊由焊控团队接管）；
-      - 后续若需与焊控团队联合离线仿真，可在子类覆写 solve_weld_trajectory()。
-    """
+    """实机焊接轨迹求解抽象接口（阶段三：支持焊接可达性判定与等弧长连续焊接轨迹求解）。"""
 
     @abstractmethod
     def evaluate_weld_reachability(self, *args, **kwargs) -> Dict[str, Any]:
         """判定某站位对给定焊段的焊接可达性并返回安全裕度摘要。"""
 
     def solve_weld_trajectory(self, *args, **kwargs) -> Optional[Dict[str, Any]]:
-        """预留接口：MVP 默认返回 None，不对外输出焊接执行轨迹。"""
+        """求解给定焊段的等弧长连续无碰焊接轨迹（趋近位 -> 焊轨 -> 撤回位）。"""
         return None

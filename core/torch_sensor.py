@@ -63,6 +63,14 @@ class BentTorchSensorModel:
         self.range_min_m = float(sc['range_min_m'])
         self.range_max_m = float(sc['range_max_m'])
         self.bracket_r = float(sc['bracket_radius_m'])
+        # 阶段二：点云采集配准相机 3D 视锥参数（水平/垂直视场角与有效测距，缺省值平滑兼容旧配置）
+        self.capture_fov_h_deg = float(sc.get('capture_fov_h_deg', 62.0))
+        self.capture_fov_v_deg = float(sc.get('capture_fov_v_deg', 46.0))
+        self.capture_fov_h_rad = math.radians(self.capture_fov_h_deg)
+        self.capture_fov_v_rad = math.radians(self.capture_fov_v_deg)
+        self.capture_working_dist_m = float(sc.get('capture_working_dist_m', 0.460))
+        self.capture_range_min_m = float(sc.get('capture_range_min_m', 0.220))
+        self.capture_range_max_m = float(sc.get('capture_range_max_m', 0.800))
 
         # 精配准 FOV 约束开关（来自 process_and_scan.yaml）
         self.fov_hard_constraint = bool(ps.get('fov_hard_constraint', True))
@@ -93,6 +101,7 @@ class BentTorchSensorModel:
         sz = self.noz_total - self.sd * math.cos(self.alpha)
         self.T_noz_sensor = make_T(rot_y(-self.alpha), [sx, 0.0, sz])
         self.T_6_sensor = self.T_6_noz @ self.T_noz_sensor
+        self.T_sensor_6 = inv_T(self.T_6_sensor)
         self.T_6_sensor_box = self.T_6_sensor @ make_T(np.eye(3), [0.0, 0.0, -0.5 * self.sensor_box[2]])
         self.T_tcp_sensor = self.T_tcp_6 @ self.T_6_sensor
 
@@ -156,4 +165,13 @@ class BentTorchSensorModel:
         """给定 Link_0 下目标精配准激光焦点位姿与工作距，求解 Zu7 全部 8 分支关节角。"""
         T_focus_6 = inv_T(self.T_6_scan_focus(standoff_m))
         T_0_link6 = T_0_focus @ T_focus_6
+        return self.kin.analytical_ik_6dof_flange(T_0_link6, q_ref=q_ref)
+
+    def solve_ik_for_sensor_pose(
+        self,
+        T_0_sensor: np.ndarray,
+        q_ref: Optional[Sequence[float]] = None,
+    ) -> List[Tuple[np.ndarray, int]]:
+        """给定 Link_0 下目标相机发射窗/光心位姿 T_0_sensor，求解 Zu7 全部 8 分支关节角。"""
+        T_0_link6 = T_0_sensor @ self.T_sensor_6
         return self.kin.analytical_ik_6dof_flange(T_0_link6, q_ref=q_ref)

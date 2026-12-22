@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -140,9 +141,9 @@ class LeftNavigatorPanel(QWidget):
         ol.addLayout(apply_row)
         sl.addWidget(ord_box)
 
-        # 单缝精配准扫描预览主操作按钮
+        # 单缝三阶段独立预览主操作按钮
         act_row = QHBoxLayout()
-        self.btn_preview_scan = QPushButton('▶ 预览选中焊缝扫描')
+        self.btn_preview_scan = QPushButton('▶ 预览该缝（采集→焊接）')
         self.btn_preview_scan.setObjectName('accentBtn')
         self.btn_back_full = QPushButton('↺ 全流程回放')
         act_row.addWidget(self.btn_preview_scan, 2)
@@ -156,11 +157,11 @@ class LeftNavigatorPanel(QWidget):
         stl = QVBoxLayout(t_st)
         stl.setContentsMargins(4, 6, 4, 4)
         self.tree_stations = QTreeWidget()
-        self.tree_stations.setHeaderLabels(['站位 / 扫描任务', '站姿 / 工艺序', '指标'])
-        self.tree_stations.setColumnWidth(0, 155)
+        self.tree_stations.setHeaderLabels(['站位 / 采集与焊接任务', '站姿 / 工艺序', '指标'])
+        self.tree_stations.setColumnWidth(0, 165)
         self.tree_stations.setColumnWidth(1, 90)
         stl.addWidget(self.tree_stations)
-        hint = QLabel('提示：单击站位定位视角，双击扫描任务直接预览该缝精配准扫描。')
+        hint = QLabel('提示：单击站位定位视角，双击焊接任务直接预览该缝「采集→焊接」全过程。')
         hint.setWordWrap(True)
         hint.setStyleSheet('color:#94a3b8; font-size:11px;')
         stl.addWidget(hint)
@@ -260,7 +261,12 @@ class LeftNavigatorPanel(QWidget):
         if self.plan is None:
             return
         for wid, wsum in self.plan.workpieces.items():
-            w_item = QTreeWidgetItem([f'{wid} ({wsum.station_count}站)', f'{wsum.scan_task_count}任务', f'外露{wsum.coverage.exposed_accessible.len_pct}%'])
+            t_cnt = wsum.weld_task_count if wsum.weld_task_count > 0 else wsum.scan_task_count
+            w_item = QTreeWidgetItem([
+                f'{wid} ({wsum.station_count}站)',
+                f'{wsum.capture_viewpoint_count}采/{t_cnt}焊',
+                f'外露{wsum.coverage.exposed_accessible.len_pct}%',
+            ])
             self.tree_stations.addTopLevelItem(w_item)
             for st in self.plan.weld_stations:
                 if st.workpiece_id != wid:
@@ -272,14 +278,33 @@ class LeftNavigatorPanel(QWidget):
                 ])
                 s_item.setData(0, Qt.UserRole, ('station', st.station_id))
                 w_item.addChild(s_item)
-                for t in st.scan_tasks:
-                    t_item = QTreeWidgetItem([
-                        f'{t.seam_id}',
-                        f'工艺#{t.weld_order}',
-                        f'{t.scan_trajectory.num_waypoints}点({int(t.scan_trajectory.step_arc_m*1000)}mm)',
+                if st.capture_plan is not None and st.capture_plan.planned_n > 0:
+                    cp = st.capture_plan
+                    c_item = QTreeWidgetItem([
+                        f'📷 采集配准 ({cp.planned_n}/{cp.requested_n}点)',
+                        f'特征 {cp.mean_feature_score:.2f}',
+                        f'覆盖 {cp.cumulative_coverage_pct}%',
                     ])
-                    t_item.setData(0, Qt.UserRole, ('seam', t.seam_id))
-                    s_item.addChild(t_item)
+                    c_item.setData(0, Qt.UserRole, ('station', st.station_id))
+                    s_item.addChild(c_item)
+                if st.weld_tasks:
+                    for wt in st.weld_tasks:
+                        t_item = QTreeWidgetItem([
+                            f'🔥 {wt.seam_id}',
+                            f'工艺#{wt.weld_order}',
+                            f'{wt.weld_trajectory.num_waypoints}点({int(wt.weld_trajectory.step_arc_m*1000)}mm)',
+                        ])
+                        t_item.setData(0, Qt.UserRole, ('seam', wt.seam_id))
+                        s_item.addChild(t_item)
+                else:
+                    for t in st.scan_tasks:
+                        t_item = QTreeWidgetItem([
+                            f'{t.seam_id}',
+                            f'工艺#{t.weld_order}',
+                            f'{t.scan_trajectory.num_waypoints}点({int(t.scan_trajectory.step_arc_m*1000)}mm)',
+                        ])
+                        t_item.setData(0, Qt.UserRole, ('seam', t.seam_id))
+                        s_item.addChild(t_item)
             w_item.setExpanded(True)
 
     def selected_seam_id(self) -> Optional[str]:
@@ -408,7 +433,7 @@ class RightInspectorPanel(QWidget):
         cl.addWidget(self.pb_tip)
         ml.addWidget(com_box)
 
-        scan_box = QGroupBox('当前精配准扫描实时遥测（主基准: workpiece_frame）')
+        scan_box = QGroupBox('三阶段实时遥测（主基准: workpiece_frame）')
         sf = QFormLayout(scan_box)
         self.lbl_phase = QLabel('—')
         self.lbl_task = QLabel('—')
@@ -422,9 +447,9 @@ class RightInspectorPanel(QWidget):
         sf.addRow('当前阶段:', self.lbl_phase)
         sf.addRow('站位 / 任务:', self.lbl_task)
         sf.addRow('最小 FCL 间隙:', self.lbl_fcl)
-        sf.addRow('相机位姿 (工件系):', self.lbl_sen_pose)
+        sf.addRow('相机 / TCP 位姿:', self.lbl_sen_pose)
         sf.addRow('Zu7 关节角 (度):', self.lbl_joints)
-        sf.addRow('焊接可达结论:', self.lbl_weld_conc)
+        sf.addRow('采集 / 焊接详情:', self.lbl_weld_conc)
         ml.addWidget(scan_box)
 
         diag_box = QGroupBox('选中焊缝可达性与不可达归因诊断')
@@ -519,9 +544,19 @@ class RightInspectorPanel(QWidget):
         pf.addRow('Y 平移增量 ΔY:', self.sp_dy)
         pl.addWidget(place_box)
 
-        opt_box = QGroupBox('约束开关与精配准扫描参数')
+        opt_box = QGroupBox('三阶段规划参数（采集点位数 n 与焊接轨迹）')
         of = QFormLayout(opt_box)
-        self.chk_fov_hard = QCheckBox('开启 IL-PF170 精配准视野硬约束（默认开）')
+        self.sp_capture_n = QSpinBox()
+        self.sp_capture_n.setRange(1, 12)
+        self.sp_capture_n.setValue(4)
+        self.sp_capture_n.setSuffix(' 点 / 站')
+        self.sp_capture_n.setToolTip('阶段二：每个焊接站位选取的高工件覆盖率、高几何特征点云采集配准点位数 n')
+        self.sp_weld_step_mm = QDoubleSpinBox()
+        self.sp_weld_step_mm.setRange(5.0, 50.0)
+        self.sp_weld_step_mm.setSingleStep(5.0)
+        self.sp_weld_step_mm.setValue(10.0)
+        self.sp_weld_step_mm.setSuffix(' mm')
+        self.chk_fov_hard = QCheckBox('开启相机视野无遮挡硬约束（默认开）')
         self.chk_fov_hard.setChecked(True)
         self.cb_stances = QComboBox()
         self.cb_stances.addItem('五档多站姿择优 (推荐)', ['stand', 'lean_fwd', 'crouch', 'crouch_lean', 'kneel'])
@@ -539,10 +574,10 @@ class RightInspectorPanel(QWidget):
         self.cb_quality = QComboBox()
         self.cb_quality.addItem('快速对比档（约 20~40 s）', PlannerQuality.FAST_PREVIEW)
         self.cb_quality.addItem('全精度交付档（约 2~5 min）', PlannerQuality.FULL_PRECISION)
+        of.addRow('每站采集点位数 n:', self.sp_capture_n)
+        of.addRow('焊接轨迹等弧长步距:', self.sp_weld_step_mm)
         of.addRow(self.chk_fov_hard)
         of.addRow('机器狗站姿策略:', self.cb_stances)
-        of.addRow('等弧长扫描步距:', self.sp_step_mm)
-        of.addRow('精配准工作距:', self.sp_standoff_mm)
         of.addRow('求解精度档位:', self.cb_quality)
         pl.addWidget(opt_box)
 
@@ -579,6 +614,12 @@ class RightInspectorPanel(QWidget):
             self.wp_checkboxes[wid] = chk
             self.cb_adj_wp.addItem(wid, wid)
 
+        rc = cfg.get('registration_capture', {})
+        if 'num_viewpoints' in rc:
+            self.sp_capture_n.setValue(max(1, min(12, int(rc['num_viewpoints']))))
+        w_step = cfg.get('welding_process', {}).get('defaults', {}).get('weld_step_m', 0.010)
+        self.sp_weld_step_mm.setValue(round(float(w_step) * 1000.0, 1))
+
     def load_plan(self, plan: MissionPlan) -> None:
         self.plan = plan
         m = plan.metadata
@@ -602,14 +643,19 @@ class RightInspectorPanel(QWidget):
         self.lbl_cov_all_seam.setText(
             f"{c.all_annotated.full_seam_pct}% ({c.all_annotated.full_seams}/{c.all_annotated.total_seams} 条)"
         )
+        cap_n_tot = t.get('capture_viewpoints', 0)
+        cap_cov = t.get('mean_capture_coverage_pct', 0.0)
+        w_tot = t.get('weld_tasks', t.get('scan_tasks', 0))
         self.lbl_totals.setText(
-            f"{t['weld_stations']} 站 / {t['scan_tasks']} 扫描段 / 转移 {t['total_transit_distance_m']} m"
+            f"{t['weld_stations']} 站 / {cap_n_tot} 采集点(均覆 {cap_cov}%) / {w_tot} 焊段 / 转移 {t['total_transit_distance_m']} m"
         )
         self.lbl_gates.setText(
             f"碰撞={v['fcl_collisions']}(最小 {v['global_min_fcl_mm']} mm) | "
-            f"越限={v['joint_limit_violations']} | 失稳={v['com_unstable_count']}(最小 {v['global_min_tip_angle_deg']}°) | "
-            f"FOV={v['scan_fov_valid_rate_pct']}%"
+            f"越限={v['joint_limit_violations']} | 失稳={v['com_unstable_count']}(最小 {v['global_min_tip_angle_deg']}°)"
         )
+        req_n_val = m.planning_params.get('capture_num_viewpoints')
+        if req_n_val is not None:
+            self.sp_capture_n.setValue(max(1, min(12, int(req_n_val))))
 
         lines = []
         for r in UNREACHABLE_REASON_ORDER:
@@ -640,20 +686,29 @@ class RightInspectorPanel(QWidget):
         self.lbl_task.setText(t_str)
         self.lbl_fcl.setText(f'{frame.fcl_clearance_mm:.2f} mm' if frame.fcl_clearance_mm < 90 else '安全（行进收臂）')
 
-        if frame.sensor_pose_wp:
-            xyz = frame.sensor_pose_wp['xyz_m']
-            rpy = [round(v * 57.2958, 1) for v in frame.sensor_pose_wp['rpy_rad']]
-            self.lbl_sen_pose.setText(f'xyz=[{xyz[0]:.3f}, {xyz[1]:.3f}, {xyz[2]:.3f}] m\nrpy={rpy}°')
+        pose_src = frame.sensor_pose_wp if frame.phase in ('CAPTURE_MOVE', 'CAPTURE_SHOT', 'FINE_SCAN', 'SCAN_DESCEND') else (frame.tcp_pose_wp or frame.sensor_pose_wp)
+        if pose_src:
+            tag = '相机' if (pose_src is frame.sensor_pose_wp) else '焊枪TCP'
+            xyz = pose_src['xyz_m']
+            rpy = [round(v * 57.2958, 1) for v in pose_src['rpy_rad']]
+            self.lbl_sen_pose.setText(f'[{tag}] xyz=[{xyz[0]:.3f}, {xyz[1]:.3f}, {xyz[2]:.3f}] m\nrpy={rpy}°')
         else:
             self.lbl_sen_pose.setText('—')
 
         q_deg = [round(float(v) * 57.2958, 1) for v in frame.q_arm]
         self.lbl_joints.setText(str(q_deg))
 
-        if frame.weld_reach_summary:
-            wr = frame.weld_reach_summary
+        if frame.capture_view_summary:
+            cv = frame.capture_view_summary
             self.lbl_weld_conc.setText(
-                f"焊接可达✓ (FCL≥{wr['min_fcl_clearance_mm']}mm, 稳定角≥{wr['min_tip_angle_deg']}°, "
+                f"点云采集 {cv['order']}/{cv['planned_n']} (单点覆 {cv['single_coverage_pct']}% · 累计覆 {cv['cumulative_coverage_pct']}% · "
+                f"特征 {cv['feature_score']:.2f} · 距 {int(cv['working_dist_m']*1000)}mm)"
+            )
+        elif frame.weld_reach_summary:
+            wr = frame.weld_reach_summary
+            arc_tag = '施焊中 🔥' if frame.weld_arc_on else '焊轨就位'
+            self.lbl_weld_conc.setText(
+                f"{arc_tag} (FCL≥{wr['min_fcl_clearance_mm']}mm, 稳定角≥{wr['min_tip_angle_deg']}°, "
                 f"roll={wr['roll_deg']}°, wa={wr['work_angle_deg']}°)"
             )
         else:
@@ -708,10 +763,10 @@ class RightInspectorPanel(QWidget):
             workpiece_overrides=overrides,
             fov_hard_constraint=self.chk_fov_hard.isChecked(),
             enabled_stances=list(self.cb_stances.currentData()),
-            scan_step_m=round(float(self.sp_step_mm.value()) / 1000.0, 4),
-            scan_standoff_m=round(float(self.sp_standoff_mm.value()) / 1000.0, 4),
+            capture_num_viewpoints=int(self.sp_capture_n.value()),
+            weld_step_m=round(float(self.sp_weld_step_mm.value()) / 1000.0, 4),
             quality=self.cb_quality.currentData(),
             base_plan_id=self.plan.metadata.plan_id if self.plan else None,
-            note=f"UI 调参重算 ({','.join(selected_wps)})",
+            note=f"UI 调参重算 ({','.join(selected_wps)}, n={int(self.sp_capture_n.value())})",
         )
         self.replan_submitted.emit(req)

@@ -45,16 +45,18 @@ def test_fastapi_full_workflow_and_exports():
     r_bad = client.get('/api/v1/assets/file/../../README.md')
     assert r_bad.status_code == 404
 
-    # 3. 提交单工件异步快速重算并轮询至成功（若已有基线则额外对比前后结果）
+    # 3. 提交单工件异步快速重算（携带自定义 n=3 与焊接步距）并轮询至成功
     base_id = health.get('current_plan_id')
     r_job = client.post(
         '/api/v1/jobs/replan',
         json={
             'active_workpieces': [first_wp],
             'fov_hard_constraint': True,
+            'capture_num_viewpoints': 3,
+            'weld_step_m': 0.012,
             'quality': 'fast_preview',
             'base_plan_id': base_id,
-            'note': 'API 单工件测试',
+            'note': 'API 单工件三阶段 n=3 测试',
         },
     )
     assert r_job.status_code == 200
@@ -72,10 +74,11 @@ def test_fastapi_full_workflow_and_exports():
     assert final_job is not None and final_job['state'] == 'succeeded', f'重算失败: final={final_job}, last={last_st}'
     target_id = final_job['plan_id']
 
-    # 4. 当前任务包与单焊缝精配准扫描查询
+    # 4. 当前任务包与单焊缝三阶段（采集 + 焊接）详情查询
     r = client.get(f'/api/v1/plans/{target_id}')
     assert r.status_code == 200
     cur_plan = r.json()
+    assert cur_plan['metadata']['planning_params']['capture_num_viewpoints'] == 3
     covered_seam = next(a['seam_id'] for a in cur_plan['reachability_audit'] if a['status'] != 'unreachable')
 
     r_scan = client.get(f'/api/v1/plans/{target_id}/seams/{covered_seam}/scan')
@@ -83,7 +86,10 @@ def test_fastapi_full_workflow_and_exports():
     scan_detail = r_scan.json()
     assert scan_detail['seam_id'] == covered_seam
     assert len(scan_detail['station_scans']) >= 1
-    assert len(scan_detail['station_scans'][0]['tasks'][0]['scan_trajectory']['waypoints']) >= 2
+    st0_detail = scan_detail['station_scans'][0]
+    assert st0_detail['capture_plan']['requested_n'] == 3
+    assert len(st0_detail['capture_plan']['viewpoints']) >= 1
+    assert len(st0_detail['weld_tasks'][0]['weld_trajectory']['waypoints']) >= 2
 
     # 5. 焊缝顺序秒级更新接口与前后方案对比
     r_ord = client.post(
@@ -102,10 +108,24 @@ def test_fastapi_full_workflow_and_exports():
     assert r_cmp.status_code == 200
     assert r_cmp.json()['target_workpieces'] == [first_wp]
 
-    # 6. 导出标准化 JSON 与单文件离线 HTML 报告（校验零外链）
+    # 6. 导出精简带注释团队交付 JSON（默认 format=handoff）与单文件离线 HTML 报告（校验零外链）
     r_json = client.get(f'/api/v1/plans/{target_id}/export/json')
     assert r_json.status_code == 200
-    assert 'schema_version' in r_json.text
+    handoff_data = r_json.json()
+    assert '_field_comments' in handoff_data
+    assert handoff_data['schema_version'] == '0.2.0'
+    assert handoff_data['robot_config']['dog_to_arm_xyz_m'] == [0.0, 0.0, 0.0814]
+    st_h = handoff_data['stations'][0]
+    assert 'stage1_dog_navigation' in st_h
+    assert 'stage2_capture_registration' in st_h
+    assert 'stage3_welding_tasks' in st_h
+    assert st_h['stage2_capture_registration']['requested_n'] == 3
+    assert 'point_state_codes' not in r_json.text
+    assert 'pts_map_m' not in r_json.text
+
+    r_full = client.get(f'/api/v1/plans/{target_id}/export/json?format=full')
+    assert r_full.status_code == 200
+    assert 'reachability_audit' in r_full.json()
 
     r_html = client.get(f'/api/v1/plans/{target_id}/export/html')
     assert r_html.status_code == 200

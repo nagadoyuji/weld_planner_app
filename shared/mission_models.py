@@ -1,11 +1,14 @@
 """
 ================================================================================
 文件：shared/mission_models.py
-用途：定义标准化离线规划与精配准扫描任务包（mission_plan_zu7_draft.json）强类型 Schema。
+用途：定义三阶段离线规划任务包强类型 Schema：
+  - 阶段一：机器狗焊接站位、五档站姿与站间 2D 避障路径；
+  - 阶段二：每站 n 个高覆盖/高特征点云采集配准点位与无碰机械臂过渡轨迹；
+  - 阶段三：每站按工艺顺序执行的机械臂连续焊接轨迹（approach / weld / retract）。
 核心约束：
-  1. 所有机器狗站位、扫描关键位与扫描轨迹均以 workpiece_frame 为主基准导出；
+  1. 所有机器狗站位、采集点位与焊接轨迹均以 workpiece_frame 为主基准；
   2. 工件元数据附带 T_map_workpiece 及 map 系冗余坐标以便仿真校验；
-  3. 仅导出精配准扫描轨迹与焊接可达性结论（weld_reachability），不含实机焊接执行轨迹；
+  3. 对外交付精简版 JSON 由 core/handoff_export.py 生成（仅保留必要参数并附带参数注释）；
   4. 支持单工件或多工件、显式焊缝先后顺序（weld_order / priority）与 7 类不可达归因。
 ================================================================================
 """
@@ -143,8 +146,107 @@ class StationStabilitySummary(BaseModel):
     status: CoMStatus
 
 
+class CaptureViewpoint(BaseModel):
+    """阶段二：单个高工件覆盖率、高几何特征点云采集配准点位（在相机可视范围内）。"""
+
+    view_id: str = Field(..., description='采集点位唯一 ID，如 W1-S1-CAP1')
+    order: int = Field(..., ge=1, description='站内采集顺序（从 1 开始）')
+    camera_pose_wp: Pose6D = Field(..., description='工件系下相机光心/发射窗位姿（主基准）')
+    tcp_pose_wp: Pose6D = Field(..., description='工件系下焊枪 TCP 位姿')
+    camera_pose_map: Pose6D = Field(..., description='map 系相机冗余核验位姿')
+    tcp_pose_map: Pose6D = Field(..., description='map 系焊枪 TCP 冗余核验位姿')
+    target_pt_wp_m: List[float] = Field(..., min_length=3, max_length=3, description='相机光轴瞄准的高特征工件目标点（工件系，m）')
+    target_pt_map_m: List[float] = Field(..., min_length=3, max_length=3, description='相机光轴瞄准的高特征工件目标点（map 系，m）')
+    q_rad: List[float] = Field(..., min_length=6, max_length=6, description='JAKA Zu7 关节角 (rad)')
+    q_deg: List[float] = Field(..., min_length=6, max_length=6, description='JAKA Zu7 关节角 (度)')
+    working_dist_m: float = Field(..., description='相机到目标特征点的观测距离 (m)')
+    fcl_clearance_mm: float = Field(..., description='全量外碰+自碰最小安全间隙 (mm)')
+    tip_angle_deg: float = Field(..., description='当前姿态整机抗倾覆稳定角 (度)')
+    single_coverage_pct: float = Field(..., description='单视点对本站局部工件 ROI 的表面覆盖率 (%)')
+    cumulative_coverage_pct: float = Field(..., description='累计至本视点的局部工件 ROI 覆盖率 (%)')
+    feature_score: float = Field(..., description='可见表面几何特征显著度评分（法向/曲率突变，0~1）')
+    visible_surface_pts: int = Field(..., ge=0, description='该视点无遮挡可见的工件采样点数')
+
+
+class StationCapturePlan(BaseModel):
+    """阶段二：单个焊接站位的 n 点位点云采集配准规划结果（含机械臂过渡轨迹）。"""
+
+    requested_n: int = Field(..., ge=1, description='用户指定的每站采集点位数 n')
+    planned_n: int = Field(..., ge=0, description='实际规划出的无碰高特征采集点位数')
+    camera_fov_h_deg: float = Field(..., description='相机水平视场角 (度)')
+    camera_fov_v_deg: float = Field(..., description='相机垂直视场角 (度)')
+    camera_range_m: List[float] = Field(..., min_length=2, max_length=2, description='相机有效工作距离区间 [min, max] (m)')
+    roi_surface_pts: int = Field(..., ge=0, description='本站局部配准 ROI 工件表面总采样点数')
+    cumulative_coverage_pct: float = Field(..., description='n 个采集点位联合覆盖的局部工件表面占比 (%)')
+    mean_feature_score: float = Field(..., description='n 个采集点位平均几何特征显著度 [0, 1]')
+    estimated_duration_sec: float = Field(..., description='阶段二点云采集预计耗时 (s)')
+    viewpoints: List[CaptureViewpoint] = Field(default_factory=list, description='按执行顺序排列的采集点位列表')
+    transition_trajectory_q_rad: List[List[float]] = Field(
+        default_factory=list,
+        description='连接收臂位与各采集点位的无碰撞/无自碰机械臂关节空间轨迹 (rad)',
+    )
+    min_fcl_clearance_mm: float = Field(default=999.0, description='采集视点与过渡轨迹最小 FCL 安全间隙 (mm)')
+    min_tip_angle_deg: float = Field(default=90.0, description='采集阶段最小整机抗倾覆稳定角 (度)')
+
+
+class WeldWaypoint(BaseModel):
+    """阶段三：机械臂焊接轨迹等弧长路点（默认步距 10 mm）。"""
+
+    s_m: float = Field(..., ge=0.0, description='沿焊缝段累计弧长 (m)')
+    seam_pt_wp_m: List[float] = Field(..., min_length=3, max_length=3, description='工件系下焊缝目标点 (m)')
+    seam_pt_map_m: List[float] = Field(..., min_length=3, max_length=3, description='map 系焊缝目标点 (m)')
+    tcp_pose_wp: Pose6D = Field(..., description='工件系下焊枪 TCP 位姿（主基准）')
+    tcp_pose_map: Pose6D = Field(..., description='map 系焊枪 TCP 冗余核验位姿')
+    q_rad: List[float] = Field(..., min_length=6, max_length=6, description='JAKA Zu7 关节角 (rad)')
+    q_deg: List[float] = Field(..., min_length=6, max_length=6, description='JAKA Zu7 关节角 (度)')
+    fcl_clearance_mm: float = Field(..., description='全量外碰+自碰最小安全间隙 (mm)')
+    tip_angle_deg: float = Field(..., description='当前姿态整机抗倾覆稳定角 (度)')
+
+
+class WeldTrajectory(BaseModel):
+    """阶段三：单条焊缝/焊段的连续等弧长焊接轨迹。"""
+
+    step_arc_m: float = Field(..., description='等弧长采样步距 (m)')
+    weld_speed_m_s: float = Field(..., description='名义焊接速度 (m/s)')
+    estimated_duration_sec: float = Field(..., description='预计施焊耗时 (s)')
+    num_waypoints: int = Field(..., ge=0, description='焊接轨迹路点数')
+    waypoints: List[WeldWaypoint] = Field(default_factory=list)
+
+
+class WeldTask(BaseModel):
+    """阶段三：单站内针对一条焊缝/焊段的完整机械臂焊接任务（趋近 -> 施焊 -> 撤回）。"""
+
+    task_id: str = Field(..., description='焊接任务 ID，如 W1-S1-WELD1')
+    exec_order: int = Field(..., ge=1, description='站内焊接执行序号（从 1 开始）')
+    global_exec_order: int = Field(..., ge=1, description='全局焊接任务序号（从 1 开始）')
+    weld_order: int = Field(..., ge=1, description='工艺焊缝先后顺序号')
+    priority: int = Field(default=100, description='工艺优先级数值（越小越优先）')
+    seam_id: str
+    workpiece_id: str
+    workpiece_frame: str
+    is_segmented: bool = False
+    segment_index: int = 1
+    covered_pt_indices: List[int] = Field(default_factory=list)
+    covered_length_m: float
+    overlap_length_m: float = 0.0
+    wire_stickout_m: float = 0.010
+    work_angle_deg: float = 0.0
+    travel_angle_deg: float = 0.0
+    roll_deg: float = 0.0
+    approach_pose: ArmScanKeyPose = Field(..., description='焊前趋近安全位（无碰、全长喷嘴检查）')
+    weld_start: ArmScanKeyPose = Field(..., description='起弧焊接起点位姿')
+    weld_end: ArmScanKeyPose = Field(..., description='收弧焊接终点位姿')
+    retract_pose: ArmScanKeyPose = Field(..., description='收弧撤回安全位（无碰、全长喷嘴检查）')
+    weld_trajectory: WeldTrajectory = Field(..., description='等弧长连续焊接轨迹')
+    min_fcl_clearance_mm: float = Field(..., description='全程最小 FCL 碰撞间隙 (mm)')
+    min_tip_angle_deg: float = Field(..., description='全程最小整机抗倾覆稳定角 (度)')
+    min_margin_m: float = Field(..., description='全程最小支撑多边形裕度 (m)')
+    min_limit_margin_deg: float = Field(..., description='全程最小关节限位余量 (度)')
+    min_singularity_sv: float = Field(..., description='全程最小雅可比奇异值 σ_min')
+
+
 class WeldStation(BaseModel):
-    """单个机器狗焊接站位（含到站精配准扫描任务列表与站间避障路径）。"""
+    """单个机器狗焊接站位（串联阶段一导航、阶段二 n 点采集配准与阶段三连续焊接轨迹）。"""
 
     station_id: str
     exec_order: int = Field(..., ge=1)
@@ -157,11 +259,13 @@ class WeldStation(BaseModel):
     body_pose_detail: BodyPoseDetail
     stability: StationStabilitySummary
     min_fcl_clearance_mm: float
-    scan_fov_valid_rate_pct: float
+    scan_fov_valid_rate_pct: float = 100.0
     transit_from_prev_wp_xy: List[List[float]] = Field(default_factory=list, description='工件系下由上一站到本站的 2D 避障路径点')
     transit_from_prev_map_xy: List[List[float]] = Field(default_factory=list, description='map 系下由上一站到本站的 2D 避障路径点')
     transit_distance_m: float = 0.0
-    scan_tasks: List[SeamScanTask] = Field(default_factory=list)
+    capture_plan: Optional[StationCapturePlan] = Field(default=None, description='阶段二：本站 n 个高覆盖/高特征点云采集配准方案')
+    weld_tasks: List[WeldTask] = Field(default_factory=list, description='阶段三：本站按工艺顺序执行的焊接轨迹任务列表')
+    scan_tasks: List[SeamScanTask] = Field(default_factory=list, description='向后兼容字段：旧版逐缝扫描任务列表')
 
 
 class CoverageMetrics(BaseModel):
@@ -219,7 +323,9 @@ class WorkpiecePlanSummary(BaseModel):
     stand_size_xyz_m: List[float]
     clamps: List[ClampObstacle] = Field(default_factory=list)
     station_count: int
-    scan_task_count: int
+    scan_task_count: int = 0
+    weld_task_count: int = 0
+    capture_viewpoint_count: int = 0
     stance_breakdown: Dict[str, int] = Field(default_factory=dict)
     coverage: DualCoverageSummary
     unreachable_breakdown: Dict[str, ReasonStat] = Field(default_factory=dict)
@@ -273,10 +379,10 @@ class MissionPlanMetadata(BaseModel):
 
 
 class MissionPlan(BaseModel):
-    """面向在线导航/精配准/臂控团队与 Qt 演示端共用的完整离线任务包。"""
+    """面向在线导航/配准/臂控团队与 Qt 演示端共用的三阶段完整离线任务包。"""
 
-    schema_version: str = '0.1.0-draft'
-    scope_notice: str = '仅含机器狗焊接站位与到站机械臂精配准扫描规划，不含粗配准采集点位与实机焊接执行轨迹'
+    schema_version: str = '0.2.0'
+    scope_notice: str = '三阶段离线规划任务包：阶段一机器狗站位导航 -> 阶段二每站 n 个高特征点云采集配准 -> 阶段三机械臂连续焊接轨迹'
     metadata: MissionPlanMetadata
     start_pose_map_xyyaw: List[float] = Field(..., min_length=3, max_length=3)
     seam_order: List[str] = Field(default_factory=list, description='本次规划生效的焊缝先后顺序列表')

@@ -12,6 +12,7 @@ from typing import Any, Dict, List
 from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, Response
 
+from core.handoff_export import build_team_handoff_json
 from core.html_report import generate_html_report
 from shared.config_models import (
     JobStatusResponse,
@@ -58,7 +59,7 @@ def get_plan_by_id(plan_id: str, request: Request) -> MissionPlan:
     return plan
 
 
-@router.get('/plans/{plan_id}/seams/{seam_id}/scan', summary='获取指定焊缝的精配准扫描任务与所属站位详情')
+@router.get('/plans/{plan_id}/seams/{seam_id}/scan', summary='获取指定焊缝所属站位的阶段二采集点与阶段三焊接轨迹详情')
 def get_seam_scan_detail(plan_id: str, seam_id: str, request: Request) -> Dict[str, Any]:
     plan = request.app.state.job_manager.get_plan(plan_id)
     if plan is None:
@@ -69,8 +70,9 @@ def get_seam_scan_detail(plan_id: str, seam_id: str, request: Request) -> Dict[s
 
     matched_entries = []
     for st in plan.weld_stations:
-        tasks = [t for t in st.scan_tasks if t.seam_id == seam_id]
-        if tasks:
+        w_tasks = [t for t in st.weld_tasks if t.seam_id == seam_id]
+        s_tasks = [t for t in st.scan_tasks if t.seam_id == seam_id]
+        if w_tasks or s_tasks:
             matched_entries.append({
                 'station_id': st.station_id,
                 'exec_order': st.exec_order,
@@ -82,7 +84,9 @@ def get_seam_scan_detail(plan_id: str, seam_id: str, request: Request) -> Dict[s
                 'stance_zh': st.stance_zh,
                 'body_pose_detail': st.body_pose_detail.model_dump(mode='json'),
                 'stability': st.stability.model_dump(mode='json'),
-                'tasks': [t.model_dump(mode='json') for t in tasks],
+                'capture_plan': st.capture_plan.model_dump(mode='json') if st.capture_plan else None,
+                'weld_tasks': [t.model_dump(mode='json') for t in w_tasks],
+                'tasks': [t.model_dump(mode='json') for t in (w_tasks if w_tasks else s_tasks)],
             })
 
     wp_summary = plan.workpieces.get(audit.workpiece_id)
@@ -140,16 +144,30 @@ async def stream_job_progress(websocket: WebSocket, job_id: str) -> None:
         return
 
 
-@router.get('/plans/{plan_id}/export/json', summary='导出标准化在线交付任务包 JSON')
-def export_plan_json(plan_id: str, request: Request) -> Response:
+@router.get('/plans/{plan_id}/export/json', summary='导出三阶段在线团队精简带注释任务包 JSON（支持 format=handoff|full）')
+def export_plan_json(
+    plan_id: str,
+    request: Request,
+    format: str = Query(
+        default='handoff',
+        pattern='^(handoff|full)$',
+        description='handoff=面向在线导航/配准/臂控团队的精简带注释三阶段格式（默认）；full=完整内部仿真任务包',
+    ),
+) -> Response:
     plan = request.app.state.job_manager.get_plan(plan_id)
     if plan is None:
         raise HTTPException(status_code=404, detail=f'未找到方案: {plan_id}')
-    payload = json.dumps(plan.model_dump(mode='json'), ensure_ascii=False, indent=2)
+    if format == 'full':
+        data_out = plan.model_dump(mode='json')
+        fname = f'mission_plan_full_zu7_{plan_id}.json'
+    else:
+        data_out = build_team_handoff_json(plan, request.app.state.job_manager.base_cfg)
+        fname = f'mission_handoff_zu7_{plan_id}.json'
+    payload = json.dumps(data_out, ensure_ascii=False, indent=2)
     return Response(
         content=payload.encode('utf-8'),
         media_type='application/json; charset=utf-8',
-        headers={'Content-Disposition': f'attachment; filename="mission_plan_zu7_{plan_id}.json"'},
+        headers={'Content-Disposition': f'attachment; filename="{fname}"'},
     )
 
 

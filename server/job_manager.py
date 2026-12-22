@@ -104,6 +104,8 @@ class PlanningJobManager:
                     'generated_at': m.generated_at,
                     'active_workpieces': m.active_workpieces,
                     'stations': m.mission_totals.get('weld_stations', 0),
+                    'capture_viewpoints': m.mission_totals.get('capture_viewpoints', 0),
+                    'weld_tasks': m.mission_totals.get('weld_tasks', 0),
                     'scan_tasks': m.mission_totals.get('scan_tasks', 0),
                     'exposed_len_pct': m.overall_coverage.exposed_accessible.len_pct,
                     'all_len_pct': m.overall_coverage.all_annotated.len_pct,
@@ -565,7 +567,8 @@ class PlanningJobManager:
                 100.0,
                 'succeeded',
                 f'规划完成：{plan.metadata.mission_totals["weld_stations"]} 站 / '
-                f'{plan.metadata.mission_totals["scan_tasks"]} 扫描任务（外露长度覆盖 '
+                f'{plan.metadata.mission_totals.get("capture_viewpoints", 0)} 采集点 / '
+                f'{plan.metadata.mission_totals.get("weld_tasks", 0)} 焊接任务（外露长度覆盖 '
                 f'{plan.metadata.overall_coverage.exposed_accessible.len_pct}%）',
                 state=JobState.SUCCEEDED,
                 plan_id=plan.metadata.plan_id,
@@ -589,6 +592,8 @@ class PlanningJobManager:
             active_workpieces=list(plan.metadata.active_workpieces),
             fov_hard_constraint=bool(plan.metadata.planning_params.get('fov_hard_constraint', True)),
             enabled_stances=list(plan.metadata.planning_params.get('enabled_stances', [])),
+            capture_num_viewpoints=int(plan.metadata.planning_params.get('capture_num_viewpoints', 4)),
+            weld_step_m=float(plan.metadata.planning_params.get('weld_step_m', 0.010)),
             seam_order=list(req.seam_order),
             seam_priorities=dict(req.seam_priorities),
             enforce_strict_seam_order=bool(req.enforce_strict_seam_order),
@@ -626,6 +631,7 @@ class PlanningJobManager:
                 'stability': c['stability'],
                 'collision': c['collision'],
                 'scene': c['scene'],
+                'registration_capture': c.get('registration_capture', {}),
                 'precision_scan': c['precision_scan'],
                 'welding_process': c['welding_process'],
                 'planner': c['planner'],

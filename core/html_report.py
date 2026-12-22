@@ -24,8 +24,24 @@ def _build_light_report_data(plan: MissionPlan) -> Dict[str, Any]:
     p = plan.model_dump(mode='json')
     lite_stations = []
     for st in p['weld_stations']:
+        cap = st.get('capture_plan') or {}
+        lite_weld_tasks = []
+        for t in st.get('weld_tasks', []):
+            lite_weld_tasks.append({
+                'task_id': t['task_id'],
+                'exec_order': t['exec_order'],
+                'global_exec_order': t['global_exec_order'],
+                'weld_order': t['weld_order'],
+                'priority': t['priority'],
+                'seam_id': t['seam_id'],
+                'covered_length_m': t['covered_length_m'],
+                'num_waypoints': t['weld_trajectory']['num_waypoints'],
+                'step_arc_m': t['weld_trajectory']['step_arc_m'],
+                'weld_min_fcl_mm': t['min_fcl_clearance_mm'],
+                'weld_min_tip_deg': t['min_tip_angle_deg'],
+            })
         lite_tasks = []
-        for t in st['scan_tasks']:
+        for t in st.get('scan_tasks', []):
             lite_tasks.append({
                 'task_id': t['task_id'],
                 'exec_order': t['exec_order'],
@@ -55,6 +71,13 @@ def _build_light_report_data(plan: MissionPlan) -> Dict[str, Any]:
             'scan_fov_valid_rate_pct': st['scan_fov_valid_rate_pct'],
             'transit_from_prev_map_xy': st['transit_from_prev_map_xy'],
             'transit_distance_m': st['transit_distance_m'],
+            'capture_summary': {
+                'requested_n': cap.get('requested_n', 0),
+                'planned_n': cap.get('planned_n', 0),
+                'cumulative_coverage_pct': cap.get('cumulative_coverage_pct', 0.0),
+                'mean_feature_score': cap.get('mean_feature_score', 0.0),
+            },
+            'weld_tasks': lite_weld_tasks,
             'scan_tasks': lite_tasks,
         })
 
@@ -144,7 +167,7 @@ def generate_html_report(plan: MissionPlan) -> str:
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>移动焊接机器人离线全局规划与精配准扫描评审报告</h1>
+      <h1>移动焊接机器人三阶段离线规划评审报告（导航 → 采集 → 焊接）</h1>
       <div class="sub" id="subtitle"></div>
     </div>
     <div id="verdict-box"></div>
@@ -167,13 +190,13 @@ def generate_html_report(plan: MissionPlan) -> str:
   </div>
 
   <div class="card" style="margin-bottom:18px;">
-    <h2>机器狗焊接站位与到站精配准扫描任务清单（主基准：workpiece_frame）</h2>
+    <h2>三阶段任务清单：机器狗站位 → 阶段二 n 点采集 → 阶段三焊接轨迹（主基准：workpiece_frame）</h2>
     <div class="scroll">
       <table>
         <thead>
           <tr>
             <th>站序</th><th>站位 ID</th><th>工件</th><th>工件系位姿 (x, y, yaw)</th>
-            <th>站姿</th><th>最小稳定角 / 裕度</th><th>最小 FCL</th><th>负责焊缝（按工艺顺序）</th>
+            <th>站姿</th><th>最小稳定角 / 裕度</th><th>最小 FCL</th><th>阶段二：点云采集</th><th>阶段三：焊接轨迹（按工艺顺序）</th>
           </tr>
         </thead>
         <tbody id="station-tbody"></tbody>
@@ -234,8 +257,8 @@ def generate_html_report(plan: MissionPlan) -> str:
     ['外露可接近 · 整缝覆盖率', C.exposed_accessible.full_seam_pct + '%', `${{C.exposed_accessible.full_seams}} / ${{C.exposed_accessible.total_seams}} 条外露焊缝`],
     ['全量标注 · 长度覆盖率', C.all_annotated.len_pct + '%', `${{C.all_annotated.covered_len_m.toFixed(3)}} / ${{C.all_annotated.total_len_m.toFixed(3)}} m`],
     ['全量标注 · 整缝覆盖率', C.all_annotated.full_seam_pct + '%', `${{C.all_annotated.full_seams}} / ${{C.all_annotated.total_seams}} 条全部焊缝`],
-    ['焊接站位 / 扫描任务', `${{T.weld_stations}} 站 / ${{T.scan_tasks}} 任务`, `转移总长 ${{T.total_transit_distance_m}} m · 扫描 ${{T.total_scan_duration_sec}} s`],
-    ['扫描模式 / 工作距', M.planning_params.scan_mode, `等弧长 ${{(M.planning_params.scan_step_m*1000).toFixed(0)}} mm · 标距 ${{(M.planning_params.scan_standoff_m*1000).toFixed(0)}} mm`],
+    ['三阶段规模汇总', `${{T.weld_stations}} 站 / ${{T.capture_viewpoints||0}} 采集点 / ${{T.weld_tasks||T.scan_tasks}} 焊段`, `转移 ${{T.total_transit_distance_m}} m · 采集 ${{T.total_capture_duration_sec||0}} s · 焊接 ${{T.total_weld_duration_sec||0}} s`],
+    ['采集参数 n / 焊接步距', `n = ${{M.planning_params.capture_num_viewpoints||4}} 点/站`, `平均覆盖 ${{T.mean_capture_coverage_pct||0}}% · 焊轨步距 ${{((M.planning_params.weld_step_m||0.01)*1000).toFixed(0)}} mm`],
   ];
   document.getElementById('kpi-cards').innerHTML = kpis.map(([t, v, s]) =>
     `<div class="card"><div class="kpi-title">${{t}}</div><div class="kpi-val">${{v}}</div><div class="kpi-sub">${{s}}</div></div>`
@@ -305,14 +328,17 @@ def generate_html_report(plan: MissionPlan) -> str:
   // 站位表
   document.getElementById('station-tbody').innerHTML = D.weld_stations.map(s => {{
     const p = s.dog_pose_wp_xyyaw;
-    const tStr = s.scan_tasks.map(t => `#${{t.weld_order}} ${{t.seam_id}} (${{t.num_waypoints}}点)`).join('<br>');
+    const tasks = (s.weld_tasks && s.weld_tasks.length) ? s.weld_tasks : (s.scan_tasks || []);
+    const tStr = tasks.map(t => `#${{t.weld_order}} ${{t.seam_id}} (${{t.num_waypoints}}点)`).join('<br>');
+    const cs = s.capture_summary || {{}};
+    const capStr = cs.planned_n ? `${{cs.planned_n}}/${{cs.requested_n}} 点 · 覆 ${{cs.cumulative_coverage_pct}}% · 特征 ${{cs.mean_feature_score}}` : '—';
     const stCls = s.stability.status === 'STABLE' ? 'ok' : (s.stability.status === 'WARN' ? 'warn' : 'bad');
     return `<tr>
       <td>${{s.exec_order}}</td><td><b>${{s.station_id}}</b></td><td>${{s.workpiece_id}}</td>
       <td>(${{p[0].toFixed(3)}}, ${{p[1].toFixed(3)}}, ${{(p[2]*57.2958).toFixed(1)}}°)</td>
       <td>${{s.stance}} (${{s.stance_zh}})</td>
       <td><span class="badge ${{stCls}}">${{s.stability.min_tip_angle_deg}}° / ${{(s.stability.min_margin_m*1000).toFixed(0)}}mm</span></td>
-      <td>${{s.min_fcl_clearance_mm}} mm</td><td>${{tStr}}</td>
+      <td>${{s.min_fcl_clearance_mm}} mm</td><td>${{capStr}}</td><td>${{tStr}}</td>
     </tr>`;
   }}).join('');
 

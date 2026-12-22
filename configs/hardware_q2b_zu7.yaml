@@ -30,7 +30,8 @@ robot:
   dog_body_box_center_xyz_m: [-0.007, 0.0, -0.018]
 
   # 机器狗 base_link -> 机械臂底座 world 的刚体安装外参（m / rad，固定轴 XYZ）
-  dog_to_arm_xyz_m: [0.22, 0.0, 0.0814]
+  # 机械臂居中安装在狗背正中间（x=0.0, y=0.0, z=背板顶面 0.0814 m），兼顾整机重心对称与四向作业臂展
+  dog_to_arm_xyz_m: [0.0, 0.0, 0.0814]
   dog_to_arm_rpy_rad: [0.0, 0.0, 0.0]
 
   # 行进与归位默认折叠收臂姿态（度，[J1..J6]）
@@ -146,9 +147,15 @@ laser_sensor:
   lookahead_m: 0.030                    # 标称激光线落在焊接 TCP 前方 +X_tcp = 30 mm
   standoff_m: 0.170                     # 标称工作距 170 mm
   tilt_deg: 15.0                        # 光轴相对喷嘴轴向后倾 15°
-  fov_half_deg: 9.7                     # 扇形激光半角（度）
+  fov_half_deg: 9.7                     # 线激光扇形半角（度）
   range_min_m: 0.127                    # 有效景深近界（m）
   range_max_m: 0.253                    # 有效景深远界（m）
+  # 阶段二：站位点云采集配准相机视锥体参数（可在替换具体 3D 相机后直接改配置）
+  capture_fov_h_deg: 62.0               # 水平视场角（度，典型 3D 结构光/RGB-D 相机）
+  capture_fov_v_deg: 46.0               # 垂直视场角（度）
+  capture_working_dist_m: 0.460         # 推荐点云采集工作距（m，兼顾单帧高覆盖与特征清晰度）
+  capture_range_min_m: 0.220            # 点云采集有效近界（m）
+  capture_range_max_m: 0.800            # 点云采集有效远界（m）
   bracket_radius_m: 0.012
   mass_kg: 0.45
   centroid_in_flange_mm: [145.0, 0.0, 125.0]

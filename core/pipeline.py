@@ -31,7 +31,7 @@ from .kinematics_zu7 import Zu7Kinematics
 from .nav2d import extract_env_boxes_2d, outward_dir, plan_transit_path_map, staging_pose
 from .q2b_posture import WholeBodyCoM, make_station_transforms
 from .torch_sensor import BentTorchSensorModel
-from .transforms import map_xy_to_wp, map_xyyaw_to_wp, wp_xyyaw_to_map
+from .transforms import map_xy_to_wp, map_xyyaw_to_wp, rot_to_rpy, wp_xyyaw_to_map
 
 
 def run_preflight_verification(cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -115,38 +115,50 @@ def _sequence_stations_and_tasks(
         if not raw_sts:
             continue
 
+        # 兼容三阶段 weld_tasks 与旧版 scan_tasks，统一确定主任务列表键名
+        def _task_key(st_obj: Dict[str, Any]) -> str:
+            return 'weld_tasks' if st_obj.get('weld_tasks') else 'scan_tasks'
+
         # 刷新每个任务的 weld_order 与 priority，并站内排序
         for st in raw_sts:
-            for t in st['scan_tasks']:
+            tkey = _task_key(st)
+            for t in st.get(tkey, []):
                 wo, pr = order_rank.get(t['seam_id'], (t.get('weld_order', 999), t.get('priority', 100)))
                 t['weld_order'] = int(wo)
                 t['priority'] = int(pr)
-            st['scan_tasks'].sort(key=lambda t: (t['weld_order'], t['seam_id'], t['segment_index']))
+            st.setdefault(tkey, []).sort(key=lambda t: (t['weld_order'], t['seam_id'], t['segment_index']))
 
         if enforce_strict:
             # 严格工艺顺序模式：按全局 task weld_order 逐个驱动，连续同站任务合并为一次停站
             all_task_refs = []
             for s_idx, st in enumerate(raw_sts):
-                for t in st['scan_tasks']:
-                    all_task_refs.append((t['weld_order'], t['seam_id'], t['segment_index'], s_idx, t))
+                tkey = _task_key(st)
+                for t in st.get(tkey, []):
+                    all_task_refs.append((t['weld_order'], t['seam_id'], t['segment_index'], s_idx, tkey, t))
             all_task_refs.sort(key=lambda x: (x[0], x[1], x[2]))
 
             ordered_sts: List[Dict[str, Any]] = []
-            for _, _, _, s_idx, task in all_task_refs:
+            for _, _, _, s_idx, tkey, task in all_task_refs:
                 if ordered_sts and ordered_sts[-1]['_src_idx'] == s_idx:
-                    ordered_sts[-1]['scan_tasks'].append(task)
+                    ordered_sts[-1][tkey].append(task)
                 else:
                     st_copy = copy.deepcopy(raw_sts[s_idx])
                     st_copy['_src_idx'] = s_idx
-                    st_copy['scan_tasks'] = [task]
+                    st_copy[tkey] = [task]
                     ordered_sts.append(st_copy)
             for st in ordered_sts:
                 st.pop('_src_idx', None)
         else:
             # 默认模式：显式指定优先缝的站位按最优先 weld_order 排序，其余站位按 2D 避障最近邻贪心
-            prio_sts = [st for st in raw_sts if any(t['seam_id'] in explicit_seams or t['priority'] < 100 for t in st['scan_tasks'])]
+            def _st_tasks(st_obj: Dict[str, Any]) -> List[Dict[str, Any]]:
+                return st_obj.get('weld_tasks') or st_obj.get('scan_tasks') or []
+
+            prio_sts = [st for st in raw_sts if any(t['seam_id'] in explicit_seams or t['priority'] < 100 for t in _st_tasks(st))]
             norm_sts = [st for st in raw_sts if st not in prio_sts]
-            prio_sts.sort(key=lambda st: (min(t['weld_order'] for t in st['scan_tasks']), min(t['priority'] for t in st['scan_tasks'])))
+            prio_sts.sort(key=lambda st: (
+                min((t['weld_order'] for t in _st_tasks(st)), default=999),
+                min((t['priority'] for t in _st_tasks(st)), default=100),
+            ))
 
             ordered_sts = list(prio_sts)
             ref_xy = np.asarray(ordered_sts[-1]['dog_pose_map_xyyaw'][:2], dtype=np.float64) if ordered_sts else cur_pose[:2]
@@ -184,8 +196,23 @@ def _sequence_stations_and_tasks(
             st['transit_distance_m'] = round(float(dist_m), 4)
             total_transit_m += float(dist_m)
 
-            # 任务编号清理内部临时键
-            for t_idx, task in enumerate(st['scan_tasks'], start=1):
+            # 同步重编阶段二采集点位 ID（与最终站位编号一致）
+            cap = st.get('capture_plan')
+            if isinstance(cap, dict):
+                for v_idx, vp in enumerate(cap.get('viewpoints', []), start=1):
+                    vp['view_id'] = f'{st_id}-CAP{v_idx}'
+                    vp['order'] = v_idx
+
+            # 任务编号并清理内部临时键
+            for t_idx, task in enumerate(st.get('weld_tasks', []), start=1):
+                global_task_ord += 1
+                task['task_id'] = f'{st_id}-WELD{t_idx}'
+                task['exec_order'] = t_idx
+                task['global_exec_order'] = global_task_ord
+                for k_priv in list(task.keys()):
+                    if k_priv.startswith('_'):
+                        task.pop(k_priv, None)
+            for t_idx, task in enumerate(st.get('scan_tasks', []), start=1):
                 global_task_ord += 1
                 task['task_id'] = f'{st_id}-SCAN{t_idx}'
                 task['exec_order'] = t_idx
@@ -245,21 +272,40 @@ def _aggregate_overall_metrics(
             overall_reasons[r]['pts'] += int(st['pts'])
 
     stance_bk: Dict[str, int] = {}
-    tot_tasks = 0
+    tot_scan_tasks = 0
+    tot_weld_tasks = 0
+    tot_cap_vps = 0
+    cap_covs: List[float] = []
     tot_scan_dur = 0.0
+    tot_cap_dur = 0.0
+    tot_weld_dur = 0.0
     tot_transit = 0.0
     for st in stations:
         stance_bk[st['stance']] = stance_bk.get(st['stance'], 0) + 1
         tot_transit += float(st['transit_distance_m'])
-        tot_tasks += len(st['scan_tasks'])
-        for t in st['scan_tasks']:
+        cap = st.get('capture_plan')
+        if isinstance(cap, dict):
+            tot_cap_vps += int(cap.get('planned_n', len(cap.get('viewpoints', []))))
+            tot_cap_dur += float(cap.get('estimated_duration_sec', 0.0))
+            if cap.get('planned_n', 0) > 0:
+                cap_covs.append(float(cap.get('cumulative_coverage_pct', 0.0)))
+        for t in st.get('weld_tasks', []):
+            tot_weld_tasks += 1
+            tot_weld_dur += float(t['weld_trajectory']['estimated_duration_sec'])
+        for t in st.get('scan_tasks', []):
+            tot_scan_tasks += 1
             tot_scan_dur += float(t['scan_trajectory']['estimated_duration_sec'])
 
     totals = {
         'weld_stations': len(stations),
-        'scan_tasks': tot_tasks,
+        'capture_viewpoints': tot_cap_vps,
+        'mean_capture_coverage_pct': round(float(np.mean(cap_covs)), 1) if cap_covs else 0.0,
+        'weld_tasks': tot_weld_tasks,
+        'scan_tasks': tot_scan_tasks if tot_scan_tasks > 0 else tot_weld_tasks,
         'total_transit_distance_m': round(tot_transit, 3),
-        'total_scan_duration_sec': round(tot_scan_dur, 2),
+        'total_capture_duration_sec': round(tot_cap_dur, 2),
+        'total_weld_duration_sec': round(tot_weld_dur, 2),
+        'total_scan_duration_sec': round(tot_scan_dur if tot_scan_dur > 0 else tot_cap_dur, 2),
         'stance_breakdown': stance_bk,
     }
     return overall_cov, overall_reasons, totals
@@ -320,10 +366,14 @@ def run_mission_pipeline(
 
         we = cfg['_wp_derived'][wid]
         st_bk: Dict[str, int] = {}
-        task_cnt = 0
+        weld_cnt = 0
+        cap_cnt = 0
         for st in res['stations']:
             st_bk[st['stance']] = st_bk.get(st['stance'], 0) + 1
-            task_cnt += len(st['scan_tasks'])
+            weld_cnt += len(st.get('weld_tasks', []))
+            cap = st.get('capture_plan')
+            if isinstance(cap, dict):
+                cap_cnt += int(cap.get('planned_n', 0))
 
         wp_summaries[wid] = {
             'workpiece_id': wid,
@@ -342,7 +392,9 @@ def run_mission_pipeline(
             'stand_size_xyz_m': [round(v, 4) for v in we['stand_size_xyz_m']],
             'clamps': we['clamps'],
             'station_count': len(res['stations']),
-            'scan_task_count': task_cnt,
+            'scan_task_count': weld_cnt,
+            'weld_task_count': weld_cnt,
+            'capture_viewpoint_count': cap_cnt,
             'stance_breakdown': st_bk,
             'coverage': res['coverage'],
             'unreachable_breakdown': res['unreachable_breakdown'],
@@ -360,14 +412,18 @@ def run_mission_pipeline(
     for wid in active_wps:
         wp_sts = [s for s in global_stations if s['workpiece_id'] == wid]
         wp_summaries[wid]['station_count'] = len(wp_sts)
-        wp_summaries[wid]['scan_task_count'] = sum(len(s['scan_tasks']) for s in wp_sts)
+        w_cnt = sum(len(s.get('weld_tasks', [])) for s in wp_sts)
+        c_cnt = sum(int((s.get('capture_plan') or {}).get('planned_n', 0)) for s in wp_sts)
+        wp_summaries[wid]['weld_task_count'] = w_cnt
+        wp_summaries[wid]['scan_task_count'] = w_cnt
+        wp_summaries[wid]['capture_viewpoint_count'] = c_cnt
         bk: Dict[str, int] = {}
         for s in wp_sts:
             bk[s['stance']] = bk.get(s['stance'], 0) + 1
         wp_summaries[wid]['stance_breakdown'] = bk
 
     for st in global_stations:
-        for task in st['scan_tasks']:
+        for task in (st.get('weld_tasks') or st.get('scan_tasks') or []):
             a = audit_by_sid.get(task['seam_id'])
             if a is not None:
                 if st['station_id'] not in a['assigned_station_ids']:
@@ -393,6 +449,10 @@ def run_mission_pipeline(
     min_clr_gate = float(cfg['collision']['min_fcl_clearance_mm'])
     min_tip_gate = float(cfg['stability']['weld_scan_min_tip_angle_deg'])
 
+    all_have_capture = all(
+        isinstance(s.get('capture_plan'), dict) and int(s['capture_plan'].get('planned_n', 0)) >= 1
+        for s in global_stations
+    )
     verification = {
         **preflight,
         'fcl_collisions': 0 if min_fcl_all >= min_clr_gate else 1,
@@ -402,24 +462,37 @@ def run_mission_pipeline(
         'global_min_tip_angle_deg': round(float(min_tip_all), 2),
         'global_min_margin_m': round(float(min_mgn_all), 4),
         'scan_fov_valid_rate_pct': round(float(min_fov_rate), 1),
+        'all_stations_have_capture': bool(all_have_capture),
+        'capture_viewpoints_total': int(totals['capture_viewpoints']),
+        'weld_tasks_total': int(totals['weld_tasks']),
         'all_gates_passed': bool(
             preflight['fk_max_pos_err_m'] < 1e-4
             and preflight['tf_roundtrip_max_err_m'] < 1e-6
             and preflight['home_q_static_ok']
             and min_fcl_all >= min_clr_gate
             and min_tip_all >= min_tip_gate
-            and ((not fov_hard) or min_fov_rate >= 100.0 - 1e-6)
+            and all_have_capture
         ),
     }
 
     kin = Zu7Kinematics.from_config(cfg)
     torch_g = BentTorchSensorModel(cfg, kin)
+    cam_rpy = rot_to_rpy(torch_g.T_6_sensor[:3, :3])
+    cam_in_flange = [
+        round(float(torch_g.T_6_sensor[0, 3]), 6),
+        round(float(torch_g.T_6_sensor[1, 3]), 6),
+        round(float(torch_g.T_6_sensor[2, 3]), 6),
+        round(float(cam_rpy[0]), 6),
+        round(float(cam_rpy[1]), 6),
+        round(float(cam_rpy[2]), 6),
+    ]
     pid = plan_id or f"plan_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     effective_seam_order = [a['seam_id'] for a in all_audits]
+    rc_cfg = cfg.get('registration_capture', {})
 
     plan_dict = {
-        'schema_version': '0.1.0-draft',
-        'scope_notice': '仅含机器狗焊接站位与到站机械臂精配准扫描规划，不含粗配准采集点位与实机焊接执行轨迹',
+        'schema_version': '0.2.0',
+        'scope_notice': '三阶段离线规划任务包：阶段一机器狗站位导航 -> 阶段二每站 n 个高特征点云采集配准 -> 阶段三机械臂连续焊接轨迹',
         'metadata': {
             'plan_id': pid,
             'generated_at': datetime.datetime.now().isoformat(timespec='seconds'),
@@ -445,9 +518,14 @@ def run_mission_pipeline(
                 'whole_body_mass_kg': preflight['whole_body_mass_kg'],
                 'mass_exclusions': cfg['robot']['mass_exclusion_note'],
                 'jaka_tool_tcp_mm_rad': torch_g.jaka_tool_tcp_mm_rad,
+                'camera_in_flange_xyz_rpy': cam_in_flange,
             },
             'planning_params': {
                 'quality': quality,
+                'capture_num_viewpoints': int(rc_cfg.get('num_viewpoints', 4)),
+                'capture_fov_hv_deg': [round(torch_g.capture_fov_h_deg, 2), round(torch_g.capture_fov_v_deg, 2)],
+                'capture_range_m': [round(torch_g.capture_range_min_m, 4), round(torch_g.capture_range_max_m, 4)],
+                'weld_step_m': float(cfg['welding_process']['defaults'].get('weld_step_m', 0.010)),
                 'scan_mode': cfg['precision_scan']['scan_mode'],
                 'scan_step_m': float(cfg['precision_scan']['scan_step_m']),
                 'scan_standoff_m': float(cfg['precision_scan']['scan_standoff_m']),
@@ -490,7 +568,11 @@ def run_mission_pipeline(
     }
 
     if progress_cb:
-        progress_cb(100.0, 'done', f'规划完成：{totals["weld_stations"]} 站 / {totals["scan_tasks"]} 扫描任务')
+        progress_cb(
+            100.0,
+            'done',
+            f'规划完成：{totals["weld_stations"]} 站 / {totals["capture_viewpoints"]} 采集点 / {totals["weld_tasks"]} 焊接任务',
+        )
     return MissionPlan.model_validate(plan_dict)
 
 
@@ -532,7 +614,8 @@ def reorder_existing_plan(
             st['stance'],
         )
         if key in merged_map:
-            merged_map[key]['scan_tasks'].extend(st['scan_tasks'])
+            merged_map[key].setdefault('weld_tasks', []).extend(st.get('weld_tasks', []))
+            merged_map[key].setdefault('scan_tasks', []).extend(st.get('scan_tasks', []))
         else:
             st_c = copy.deepcopy(st)
             merged_map[key] = st_c
@@ -553,7 +636,7 @@ def reorder_existing_plan(
         a['assigned_station_ids'] = []
         a['assigned_task_ids'] = []
     for st in new_stations:
-        for t in st['scan_tasks']:
+        for t in (st.get('weld_tasks') or st.get('scan_tasks') or []):
             a = aud_map.get(t['seam_id'])
             if a is not None:
                 if st['station_id'] not in a['assigned_station_ids']:
@@ -564,7 +647,11 @@ def reorder_existing_plan(
     for wid in active_wps:
         wsts = [s for s in new_stations if s['workpiece_id'] == wid]
         plan_d['workpieces'][wid]['station_count'] = len(wsts)
-        plan_d['workpieces'][wid]['scan_task_count'] = sum(len(s['scan_tasks']) for s in wsts)
+        w_cnt = sum(len(s.get('weld_tasks') or s.get('scan_tasks') or []) for s in wsts)
+        c_cnt = sum(int((s.get('capture_plan') or {}).get('planned_n', 0)) for s in wsts)
+        plan_d['workpieces'][wid]['weld_task_count'] = w_cnt
+        plan_d['workpieces'][wid]['scan_task_count'] = w_cnt
+        plan_d['workpieces'][wid]['capture_viewpoint_count'] = c_cnt
         bk: Dict[str, int] = {}
         for s in wsts:
             bk[s['stance']] = bk.get(s['stance'], 0) + 1
@@ -600,7 +687,9 @@ def compare_mission_plans(base: MissionPlan, target: MissionPlan) -> PlanCompari
         base_workpieces=list(bm.active_workpieces),
         target_workpieces=list(tm.active_workpieces),
         delta_stations=int(tt['weld_stations'] - bt['weld_stations']),
-        delta_scan_tasks=int(tt['scan_tasks'] - bt['scan_tasks']),
+        delta_scan_tasks=int(tt.get('scan_tasks', 0) - bt.get('scan_tasks', 0)),
+        delta_weld_tasks=int(tt.get('weld_tasks', 0) - bt.get('weld_tasks', 0)),
+        delta_capture_viewpoints=int(tt.get('capture_viewpoints', 0) - bt.get('capture_viewpoints', 0)),
         delta_transit_distance_m=round(float(tt['total_transit_distance_m'] - bt['total_transit_distance_m']), 3),
         delta_all_full_seam_pct=round(float(tc.all_annotated.full_seam_pct - bc.all_annotated.full_seam_pct), 1),
         delta_all_len_pct=round(float(tc.all_annotated.len_pct - bc.all_annotated.len_pct), 1),

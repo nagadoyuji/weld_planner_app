@@ -85,8 +85,8 @@ def dog_pose_valid(
     hl = sp['ob_hl'] + extra_pad
     hw = sp['ob_hw'] + extra_pad
     deck_top_z = sp['z'] + deck_top_z_local
-    arm_x_w = x + float(arm_mount_xyz[0]) * math.cos(yaw)
-    arm_y_w = y + float(arm_mount_xyz[0]) * math.sin(yaw)
+    arm_x_w = x + float(arm_mount_xyz[0]) * math.cos(yaw) - float(arm_mount_xyz[1]) * math.sin(yaw)
+    arm_y_w = y + float(arm_mount_xyz[0]) * math.sin(yaw) + float(arm_mount_xyz[1]) * math.cos(yaw)
 
     if env_boxes:
         for eb in env_boxes:
@@ -315,7 +315,7 @@ def check_frame_obb_safe(
             if obb_hits_aabb(cx, cy, yaw, hl, hw, eb):
                 return False
     for we in wp_entries:
-        if obb_hits_aabb(cx, cy, yaw, hl, hw, we['stand_box']):
+        if we.get('stand_box') is not None and obb_hits_aabb(cx, cy, yaw, hl, hw, we['stand_box']):
             return False
         if deck_top_z + 0.03 >= we['wp_z']:
             if obb_hits_aabb(cx, cy, yaw, hl, hw, we['wp_box']):

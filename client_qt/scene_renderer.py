@@ -140,7 +140,12 @@ class WeldSceneWidget(QWidget):
         # 动态图元缓存（就地更新 points 与颜色，不反复创建销毁）
         self.laser_fan_mesh: Optional[pv.PolyData] = None
         self.laser_fan_actor: Any = None
+        self.capture_frustum_mesh: Optional[pv.PolyData] = None
+        self.capture_frustum_actor: Any = None
+        self.capture_target_actor: Any = None
+        self.weld_arc_actor: Any = None
         self.scanned_line_actor: Any = None
+        self.welded_line_actor: Any = None
         self.selected_seam_actor: Any = None
 
         # 重心稳定性 3D 图元
@@ -386,13 +391,35 @@ class WeldSceneWidget(QWidget):
         # 5. 加载机器狗 13 连杆、机械臂 7 连杆与焊枪/相机（兼容真实 CAD、脱敏占位与自定义上传替换）
         self._load_robot_actors(assets_root, anim_builder.cfg, anim_builder.torch_g)
 
-        # 6. 动态 IL-PF170 红色激光扇面（单三角形，就地更新顶点）
+        # 6. 动态图元：阶段二点云采集 3D 矩形相机视锥体 + 阶段三焊接电弧球 + 兼容线激光扇面
         self.laser_fan_mesh = pv.PolyData(
             np.zeros((3, 3), dtype=np.float64),
             faces=np.array([3, 0, 1, 2], dtype=np.int64),
         )
         self.laser_fan_actor = self.plotter.add_mesh(self.laser_fan_mesh, color='#ff2a2a', opacity=0.42, show_edges=True, edge_color='#ff6b6b')
         self.laser_fan_actor.SetVisibility(False)
+
+        # 阶段二：5 顶点四棱锥 3D 相机视锥体（顶点 0=光心，1~4=成像平面四角）
+        self.capture_frustum_mesh = pv.PolyData(
+            np.zeros((5, 3), dtype=np.float64),
+            faces=np.array([
+                3, 0, 1, 2,
+                3, 0, 2, 3,
+                3, 0, 3, 4,
+                3, 0, 4, 1,
+                4, 1, 2, 3, 4,
+            ], dtype=np.int64),
+        )
+        self.capture_frustum_actor = self.plotter.add_mesh(
+            self.capture_frustum_mesh, color='#38bdf8', opacity=0.26, show_edges=True, edge_color='#7dd3fc', line_width=1.8,
+        )
+        self.capture_frustum_actor.SetVisibility(False)
+        self.capture_target_actor = self.plotter.add_mesh(pv.Sphere(radius=0.018), color='#00f5ff')
+        self.capture_target_actor.SetVisibility(False)
+
+        # 阶段三：焊丝尖端焊接电弧光球
+        self.weld_arc_actor = self.plotter.add_mesh(pv.Sphere(radius=0.022), color='#fbbf24', ambient=0.85, diffuse=0.4)
+        self.weld_arc_actor.SetVisibility(False)
 
         # 7. 动态 3D 质心稳定图元（球、投影盘、重力垂线、支撑多边形、裕度线）
         self.com_sphere_actor = self.plotter.add_mesh(pv.Sphere(radius=0.052), color='#22c55e')
@@ -405,6 +432,7 @@ class WeldSceneWidget(QWidget):
         self.com_margin_actor = self.plotter.add_mesh(self.com_margin_mesh, color='#fde047', line_width=4.5)
 
         self.scanned_line_actor = None
+        self.welded_line_actor = None
         self.selected_seam_actor = None
         self._robot_loaded = True
         self.reset_overview()
@@ -437,7 +465,49 @@ class WeldSceneWidget(QWidget):
             s_off = self._custom_hw_mats.get('sensor')
             self.sensor_actor.user_matrix = _np4_to_vtk_mat(T6 @ s_off if s_off is not None else T6)
 
-        # 3. IL-PF170 动态激光扇面
+        # 3a. 阶段二：点云采集 3D 矩形视锥体与目标特征点高亮
+        if self.capture_frustum_actor is not None and self.capture_frustum_mesh is not None:
+            if frame.capture_frustum_on and self.anim_builder is not None:
+                T_sen = kin_res['T_map_sensor']
+                o_s = T_sen[:3, 3]
+                R_s = T_sen[:3, :3]
+                wd = float(frame.capture_working_dist_m)
+                hx = wd * math.tan(0.5 * self.anim_builder.torch_g.capture_fov_h_rad)
+                hy = wd * math.tan(0.5 * self.anim_builder.torch_g.capture_fov_v_rad)
+                c1 = o_s + R_s @ np.array([-hx, -hy, wd])
+                c2 = o_s + R_s @ np.array([+hx, -hy, wd])
+                c3 = o_s + R_s @ np.array([+hx, +hy, wd])
+                c4 = o_s + R_s @ np.array([-hx, +hy, wd])
+                self.capture_frustum_mesh.points[:] = np.vstack([o_s, c1, c2, c3, c4])
+                self.capture_frustum_mesh.Modified()
+                self.capture_frustum_actor.SetVisibility(True)
+                if self.capture_target_actor is not None and frame.capture_target_map:
+                    self.capture_target_actor.user_matrix = make_T(np.eye(3), frame.capture_target_map)
+                    self.capture_target_actor.SetVisibility(True)
+            else:
+                self.capture_frustum_actor.SetVisibility(False)
+                if self.capture_target_actor is not None:
+                    self.capture_target_actor.SetVisibility(False)
+
+        # 3b. 阶段三：焊接电弧球与动态高亮已焊焊道（橙金光柱）
+        if self.weld_arc_actor is not None:
+            if frame.weld_arc_on:
+                tcp_p = kin_res['T_map_tcp'][:3, 3]
+                self.weld_arc_actor.user_matrix = make_T(np.eye(3), tcp_p)
+                self.weld_arc_actor.SetVisibility(True)
+            else:
+                self.weld_arc_actor.SetVisibility(False)
+
+        if self.welded_line_actor is not None:
+            self.plotter.remove_actor(self.welded_line_actor, render=False)
+            self.welded_line_actor = None
+        if len(frame.welded_pts_map) >= 2:
+            m_wd = _polyline_mesh(frame.welded_pts_map)
+            self.welded_line_actor = self.plotter.add_mesh(
+                m_wd, color='#fb923c', line_width=8.8, render_lines_as_tubes=True, render=False,
+            )
+
+        # 3c. 兼容模式：IL-PF170 动态激光扇面
         if self.laser_fan_actor is not None and self.laser_fan_mesh is not None:
             if frame.laser_on and self.anim_builder is not None:
                 T_sen = kin_res['T_map_sensor']

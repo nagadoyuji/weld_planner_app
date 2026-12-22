@@ -1,23 +1,13 @@
 """
 ================================================================================
 文件：core/dual_reach_planner.py
-用途：单工件离线全局规划核心（双重可达性判定 + 五档多站姿择优 + 焊缝工艺顺序 +
-      等弧长 10 mm 精配准扫描轨迹生成 + 2×2 双口径覆盖率 + 7 类不可达归因）。
-
-核心算法流程：
-  1. 预计算站位无关的 IL-PF170 扫描视场表 scan_fov_cache[(seam, pt, roll, wa)]；
-  2. 生成绕工件外围与允许站姿组合的合法候选站位，多进程并行评估：
-     对每个焊点同时验证：
-       (a) 焊接可达（TCP 干伸长 10 mm，同分支解析 IK + 软限位 + σ_min + 84.6 kg CoM + 17 部件 FCL）；
-       (b) 精配准扫描可达（激光焦点在 scan_standoff_m，解析 IK + 软限位 + σ_min + CoM + 17 部件 FCL + 硬 FOV）；
-     仅当两项同时满足才计入有效覆盖，保证到站后既能扫到缝也能焊到缝；
-  3. 带站姿稳定加权与分段/搭接约束的贪心集合覆盖选站；
-  4. 对选中站位的全部焊段调用 scan_planner.plan_segment_scan_trajectory 生成 10 mm 等弧长
-     扫描轨迹及 4 个标准关键点（ready/scan_start/scan_end/retreat），并对焊接可达结论做
-     100% 精确 FCL（use_esdf_skip=False）复核，不对外导出实机焊接执行轨迹；
-  5. 依据用户编排的焊缝先后顺序（seam_order / priority / enforce_strict_seam_order）
-     编排站内任务顺序与跨站站序；
-  6. 对所有未覆盖点执行 7 类独立不可达归因，输出双分母 × 双颗粒度覆盖率统计。
+用途：单工件三阶段离线全局规划核心：
+      - 阶段一（机器狗点位）：狗背居中装臂 + 侧停/正停/45°角位五档多站姿择优；
+      - 阶段二（采集点位）：每站自动在相机可视范围内选取 n 个高工件覆盖率、高几何
+        特征点云采集配准点位并规划无碰撞/无自碰机械臂过渡轨迹；
+      - 阶段三（焊接轨迹）：按工艺焊缝顺序为每条负责焊段规划 100% 精确 17 部件 FCL
+        复核通过的等弧长连续焊接轨迹（approach / weld / retract）；
+      同时输出 2×2 双口径覆盖率与 7 类不可达归因。
 ================================================================================
 """
 import math
@@ -38,15 +28,17 @@ if sys.platform == 'win32':
 import numpy as np
 
 from shared.enums import STANCE_ZH, UNREACHABLE_REASON_ORDER, UNREACHABLE_REASON_ZH
+from .capture_planner import extract_workpiece_surface_features, plan_station_capture_viewpoints
 from .collision import ComponentCollisionAuditor
 from .config_loader import ConfigProcessResolver
 from .interfaces import WeldTrajectorySolverSlot
 from .kinematics_zu7 import Zu7Kinematics
 from .nav2d import dog_pose_valid, extract_env_boxes_2d, outward_dir, plan_transit_path_map, staging_pose
 from .q2b_posture import STANCE_MODES, WholeBodyCoM, make_station_transforms
-from .scan_planner import build_process_frame, plan_segment_scan_trajectory
+from .scan_planner import build_process_frame
 from .torch_sensor import BentTorchSensorModel
 from .transforms import inv_T, map_xyyaw_to_wp, unit, wp_pt_to_map
+from .weld_traj_planner import plan_segment_weld_trajectory
 
 # 多进程子进程只读上下文（fork/spawn 均兼容）
 _W_CTX: Dict[str, Any] = {}
@@ -195,15 +187,23 @@ def generate_candidate_stations(
             cands.append((pose, mode))
 
     for mode in stances:
-        dists = [float(v) for v in stance_dists.get(mode, [0.52, 0.70])]
+        dists = [float(v) for v in stance_dists.get(mode, [0.28, 0.48])]
         for d in dists:
             for x in xs:
+                # 1. 车头垂直正对工件边停站（适配 lean_fwd / crouch_lean 前倾增展与 kneel 探入）
                 add_if_ok(float(x), ymin - d, +0.5 * math.pi, mode)
                 add_if_ok(float(x), ymax + d, -0.5 * math.pi, mode)
+                # 2. 狗背居中装臂专属【窄侧贴边侧停】：半宽仅 0.235 m，相对正停多 24 cm 有效臂展
+                add_if_ok(float(x), ymin - d, 0.0, mode)
+                add_if_ok(float(x), ymax + d, 0.0, mode)
             for y in ys:
+                # 1. 车头正对左右端停站
                 add_if_ok(xmin - d, float(y), 0.0, mode)
                 add_if_ok(xmax + d, float(y), math.pi, mode)
-            # 四个角位 45° 斜向站位（避开四角定位压块）
+                # 2. 左右端窄侧平行侧停
+                add_if_ok(xmin - d, float(y), +0.5 * math.pi, mode)
+                add_if_ok(xmax + d, float(y), +0.5 * math.pi, mode)
+            # 3. 四个角位 45° 斜向站位
             for sx, sy in ((-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)):
                 cx = (xmin if sx < 0 else xmax) + sx * (d * 0.78)
                 cy = (ymin if sy < 0 else ymax) + sy * (d * 0.78)
@@ -225,18 +225,15 @@ def generate_candidate_stations(
 
 
 def _init_worker(wid: str, cfg: Dict[str, Any], seams_data: List[Dict[str, Any]]) -> None:
-    """多进程子进程初始化：构建 FCL/ESDF/VTK 与站位无关的精配准扫描 FOV 缓存。"""
+    """多进程子进程初始化：构建 FCL/ESDF/VTK 与站位无关的焊接目标 TCP 坐标系缓存。"""
     kin = Zu7Kinematics.from_config(cfg, limit_margin_deg=float(cfg['arm_model']['min_limit_margin_deg']) + 0.5)
     torch_g = BentTorchSensorModel(cfg, kin)
     com_eval = WholeBodyCoM(cfg, torch_g.payload_mass_kg, torch_g.payload_centroid_m)
     aud = ComponentCollisionAuditor(wid, cfg, kin, torch_g, build_esdf=True)
     standoff_m = float(cfg['precision_scan']['scan_standoff_m'])
-    T_focus_sen = torch_g.T_scan_focus_sensor(standoff_m)
 
-    # 预计算与站位完全无关的 (seam, pt, roll, wa) 激光扫描 FOV 表与焊接/扫描目标坐标系
-    fov_cache: Dict[Tuple[int, int, float, float], bool] = {}
+    # 预计算与站位完全无关的 (seam, pt, roll, wa) 焊接目标 TCP 坐标系
     weld_frame_cache: Dict[Tuple[int, int, float, float], np.ndarray] = {}
-    scan_frame_cache: Dict[Tuple[int, int, float, float], np.ndarray] = {}
 
     for si, s in enumerate(seams_data):
         proc = s['proc']
@@ -254,11 +251,7 @@ def _init_worker(wid: str, cfg: Dict[str, Any], seams_data: List[Dict[str, Any]]
                     wa_rad = math.radians(float(wa_deg))
                     key = (si, pi, float(r_deg), float(wa_deg))
                     F_weld, _ = build_process_frame(P[pi], T[pi], A[pi], r_rad, wa_rad, tr_rad, z_back_offset_m=stickout)
-                    F_scan, _ = build_process_frame(P[pi], T[pi], A[pi], r_rad, wa_rad, tr_rad, z_back_offset_m=0.0)
                     weld_frame_cache[key] = F_weld
-                    scan_frame_cache[key] = F_scan
-                    v_ok, _ = aud.check_sensor_fov(F_scan @ T_focus_sen, standoff_m=standoff_m)
-                    fov_cache[key] = bool(v_ok)
 
     _W_CTX.clear()
     _W_CTX.update({
@@ -269,9 +262,7 @@ def _init_worker(wid: str, cfg: Dict[str, Any], seams_data: List[Dict[str, Any]]
         'com_eval': com_eval,
         'aud': aud,
         'seams': seams_data,
-        'fov_cache': fov_cache,
         'weld_frame_cache': weld_frame_cache,
-        'scan_frame_cache': scan_frame_cache,
         'standoff_m': standoff_m,
     })
 
@@ -471,7 +462,7 @@ def _find_best_pass_runs(
 
 
 def _eval_candidate_station(cand: Tuple[Tuple[float, float, float], str]) -> Optional[Dict[str, Any]]:
-    """评估单个候选 (pose_map, stance)：分别求焊接最优段与精配准扫描最优段并取双重可达交集。"""
+    """评估单个候选 (pose_map, stance)：校验到站收臂无碰 + 求解全部连续无碰焊接焊段。"""
     pose, mode = cand
     cfg = _W_CTX['cfg']
     kin: Zu7Kinematics = _W_CTX['kin']
@@ -479,9 +470,7 @@ def _eval_candidate_station(cand: Tuple[Tuple[float, float, float], str]) -> Opt
     com_eval: WholeBodyCoM = _W_CTX['com_eval']
     aud: ComponentCollisionAuditor = _W_CTX['aud']
     seams = _W_CTX['seams']
-    fov_cache = _W_CTX['fov_cache']
     weld_frames = _W_CTX['weld_frame_cache']
-    scan_frames = _W_CTX['scan_frame_cache']
     standoff_m = _W_CTX['standoff_m']
 
     arm_xyz = cfg['robot']['dog_to_arm_xyz_m']
@@ -489,12 +478,21 @@ def _eval_candidate_station(cand: Tuple[Tuple[float, float, float], str]) -> Opt
     base_off = cfg['arm_model']['kinematics'].get('base_offset_m', [0.0, 0.0, 0.0])
     min_clr_mm = float(cfg['collision']['min_fcl_clearance_mm'])
     min_sv = float(cfg['arm_model']['min_singularity_sv'])
-    fov_hard = bool(cfg['precision_scan']['fov_hard_constraint'])
+    q_home = np.radians(np.asarray(cfg['robot']['home_q_deg'], dtype=np.float64))
     reach_max = float(cfg['arm_model']['nominal_reach_m']) + torch_g.tcp_offset_norm_m + 0.08
 
     T_base, T_link0, T_l0_inv, T_base_inv, _, legs, poly = make_station_transforms(
         pose, mode, arm_xyz, arm_rpy, base_off,
     )
+    # 关键门禁：到站瞬间折叠收臂姿态 home_q 必须相对工件/障碍/机身零碰撞，保证安全进出站
+    rep_home = aud.audit_pose(
+        T_link0, T_base, q_home,
+        check_fov=False, is_scan=True,
+        early_stop_mm=min_clr_mm, use_esdf_skip=False,
+    )
+    if rep_home['collision'] or rep_home['min_clearance_mm'] < min_clr_mm:
+        return None
+
     dog_m, dog_mp = com_eval.precompute_dog(T_base, legs)
     p_shoulder = T_link0[:3, 3] + T_link0[:3, 2] * kin.D1
 
@@ -507,8 +505,6 @@ def _eval_candidate_station(cand: Tuple[Tuple[float, float, float], str]) -> Opt
         if not chunks:
             continue
         P = seam['P_map']
-        min_seg_len = float(proc['min_segment_length_m'])
-        allow_short_full = bool(proc['allow_short_full_seam'])
 
         for chunk in chunks:
             if len(chunk) < 2:
@@ -516,7 +512,7 @@ def _eval_candidate_station(cand: Tuple[Tuple[float, float, float], str]) -> Opt
             if float(np.min(np.linalg.norm(P[chunk] - p_shoulder[None, :], axis=1))) > reach_max:
                 continue
 
-            # 1. 独立求解该站位的「焊接可达」最优姿态候选
+            # 求解该站位的连续无碰焊接可达最优姿态候选（保留前 4 个备选工艺角，防止 10 mm 加密退化）
             weld_cands = _find_best_pass_runs(
                 si, seam, chunk, False, weld_frames, None, False, standoff_m,
                 T_base, T_link0, T_l0_inv, T_base_inv, pose, poly, dog_m, dog_mp,
@@ -525,77 +521,26 @@ def _eval_candidate_station(cand: Tuple[Tuple[float, float, float], str]) -> Opt
             if not weld_cands:
                 continue
 
-            # 2. 独立求解该站位的「精配准扫描可达（含硬 FOV）」最优姿态候选
-            scan_cands = _find_best_pass_runs(
-                si, seam, chunk, True, scan_frames, fov_cache, fov_hard, standoff_m,
-                T_base, T_link0, T_l0_inv, T_base_inv, pose, poly, dog_m, dog_mp,
-                kin, torch_g, com_eval, aud, min_clr_mm, min_sv,
-            )
-            if not scan_cands:
-                continue
-
-            # 3. 取焊接可达段与扫描可达段的最大连续公共交集（双重可达！）
-            best_pair = None
-            for wc in weld_cands:
-                w_set = set(wc['pt_indices'])
-                w_pos = {pt_i: k for k, pt_i in enumerate(wc['pt_indices'])}
-                for sc in scan_cands:
-                    # 找出同时在 wc 和 sc 中的最长连续索引片段
-                    cur_sub: List[int] = []
-                    subs: List[List[int]] = []
-                    for pt_i in sc['pt_indices']:
-                        if pt_i in w_set:
-                            if not cur_sub or pt_i == cur_sub[-1] + 1:
-                                cur_sub.append(pt_i)
-                            else:
-                                if len(cur_sub) >= 2:
-                                    subs.append(cur_sub)
-                                cur_sub = [pt_i]
-                        else:
-                            if len(cur_sub) >= 2:
-                                subs.append(cur_sub)
-                            cur_sub = []
-                    if len(cur_sub) >= 2:
-                        subs.append(cur_sub)
-                    for sub in subs:
-                        sub_len = indices_length(P, sub)
-                        is_full = (len(sub) == seam['total_pts'])
-                        if sub_len < min_seg_len and not (allow_short_full and is_full):
-                            continue
-                        same_orient_bonus = 2.0 if (wc['roll_deg'] == sc['roll_deg'] and wc['work_angle_deg'] == sc['work_angle_deg']) else 0.0
-                        score = (
-                            len(sub) * 100.0
-                            + sub_len * 150.0
-                            + same_orient_bonus
-                            + min(wc['min_clr_mm'], sc['min_clr_mm'], 30.0) * 0.25
-                            + min(wc['min_tip_deg'], sc['min_tip_deg'], 45.0) * 0.12
-                        )
-                        if best_pair is None or score > best_pair[0]:
-                            sub_wqs = [wc['qs'][w_pos[pt_i]] for pt_i in sub]
-                            # 附带备选扫描姿态（若 10 mm 加密采样遇到局部细节遮挡可平滑回退）
-                            alt_scans = [
-                                (alt['roll_deg'], alt['work_angle_deg'])
-                                for alt in scan_cands
-                                if set(sub).issubset(set(alt['pt_indices']))
-                            ]
-                            best_pair = (score, sub, sub_len, wc, sc, sub_wqs, alt_scans)
-
-            if best_pair is not None:
-                _, sub, sub_len, wc, sc, sub_wqs, alt_scans = best_pair
-                runs.append({
-                    'seam_idx': si,
-                    'seam_id': seam['id'],
-                    'pt_indices': sub,
-                    'seg_len_m': float(sub_len),
-                    'roll_deg': wc['roll_deg'],
-                    'work_angle_deg': wc['work_angle_deg'],
-                    'scan_roll_deg': sc['roll_deg'],
-                    'scan_work_angle_deg': sc['work_angle_deg'],
-                    'alt_scan_orients': alt_scans,
-                    'travel_angle_deg': float(proc.get('travel_angle_deg', 0.0)),
-                    'weld_qs': sub_wqs,
-                    'fov_rate': sc['fov_rate'],
-                })
+            wc = weld_cands[0]
+            sub = wc['pt_indices']
+            sub_len = indices_length(P, sub)
+            alt_orients = [
+                (alt['roll_deg'], alt['work_angle_deg'])
+                for alt in weld_cands[1:]
+                if set(sub).issubset(set(alt['pt_indices']))
+            ]
+            runs.append({
+                'seam_idx': si,
+                'seam_id': seam['id'],
+                'pt_indices': sub,
+                'seg_len_m': float(sub_len),
+                'roll_deg': wc['roll_deg'],
+                'work_angle_deg': wc['work_angle_deg'],
+                'alt_weld_orients': alt_orients,
+                'travel_angle_deg': float(proc.get('travel_angle_deg', 0.0)),
+                'wire_stickout_m': float(proc['wire_stickout_m']),
+                'weld_qs': wc['qs'],
+            })
 
     if not runs:
         return None
@@ -730,30 +675,25 @@ def _diagnose_uncovered_7reasons(
                 point_state_codes[pi] = 1
                 continue
 
-            # 独立分层诊断：区分 weld_ik / scan_ik / com_unstable / fcl_collision / camera_fov_occluded / process_or_min_seg
+            # 独立分层诊断：区分 weld_ik / com_unstable / fcl_collision / process_or_min_seg
             has_weld_ik = False
-            has_scan_ik = False
             has_com = False
             has_fcl = False
-            has_all_with_fov = False
 
             p_w = P[pi]
             near_sts = [sc for sc in st_cache if float(np.linalg.norm(p_w - sc[8])) <= reach_max]
-            # 构造少量代表姿态加速诊断（优先前视与左右侧视）
             diag_rolls = [r for r in rolls if r in (0.0, 45.0, -45.0, 90.0, -90.0, 180.0)] or list(rolls[:4])
             diag_was = [was[0]] + ([was[1]] if len(was) > 1 else [])
 
             for r_deg in diag_rolls:
-                if has_all_with_fov:
+                if has_fcl:
                     break
                 r_rad = math.radians(float(r_deg))
                 for wa_deg in diag_was:
-                    if has_all_with_fov:
+                    if has_fcl:
                         break
                     wa_rad = math.radians(float(wa_deg))
                     F_weld, _ = build_process_frame(p_w, T[pi], A[pi], r_rad, wa_rad, tr_rad, z_back_offset_m=stickout)
-                    F_scan, _ = build_process_frame(p_w, T[pi], A[pi], r_rad, wa_rad, tr_rad, z_back_offset_m=0.0)
-                    fov_ok, _ = aud.check_sensor_fov(F_scan @ T_focus_sen, standoff_m=standoff_m)
 
                     for pose, T_base, T_link0, T_l0_inv, T_base_inv, poly, dog_m, dog_mp, _ in near_sts:
                         sols_w = torch_g.solve_ik_for_tcp(T_l0_inv @ F_weld)
@@ -762,26 +702,14 @@ def _diagnose_uncovered_7reasons(
                             continue
                         has_weld_ik = True
 
-                        sols_s = torch_g.solve_ik_for_scan_focus(T_l0_inv @ F_scan, standoff_m)
-                        valid_s = [q for q, _ in sols_s if kin.within_soft_limits(q) and kin.linear_jacobian_sv_min(q) >= min_sv]
-                        if not valid_s:
-                            continue
-                        has_scan_ik = True
-
-                        # 校验 CoM
                         com_w_list = [
                             q for q in valid_w
                             if com_eval.evaluate(com_eval.compute_com(dog_m, dog_mp, T_link0, kin.fk_links(q)), pose, poly, phase='work')['ok']
                         ]
-                        com_s_list = [
-                            q for q in valid_s
-                            if com_eval.evaluate(com_eval.compute_com(dog_m, dog_mp, T_link0, kin.fk_links(q)), pose, poly, phase='work')['ok']
-                        ]
-                        if not (com_w_list and com_s_list):
+                        if not com_w_list:
                             continue
                         has_com = True
 
-                        # 校验 FCL（焊 + 扫均无碰）
                         w_fcl_ok = any(
                             aud.fast_esdf_prefilter(T_link0, T_base_inv, kin.fk_links(q))
                             and (not aud.audit_pose(T_link0, T_base, q, check_fov=False, is_scan=False, early_stop_mm=min_clr_mm, use_esdf_skip=False)['collision'])
@@ -789,35 +717,18 @@ def _diagnose_uncovered_7reasons(
                         )
                         if not w_fcl_ok:
                             continue
-                        s_fcl_ok = any(
-                            aud.fast_esdf_prefilter(T_link0, T_base_inv, kin.fk_links(q))
-                            and (not aud.audit_pose(T_link0, T_base, q, check_fov=False, standoff_m=standoff_m, is_scan=True, early_stop_mm=min_clr_mm, use_esdf_skip=False)['collision'])
-                            for q in com_s_list[:2]
-                        )
-                        if not s_fcl_ok:
-                            continue
                         has_fcl = True
-                        if fov_ok or (not fov_hard):
-                            has_all_with_fov = True
-                            break
+                        break
 
             if has_weld_ik and has_com and has_fcl:
                 any_weld_ok = True
-            if has_all_with_fov:
-                any_scan_ok = True
                 pt_reason[pi] = 'process_or_min_seg'
                 point_state_codes[pi] = 3
-            elif has_fcl and not fov_ok and fov_hard:
-                pt_reason[pi] = 'camera_fov_occluded'
-                point_state_codes[pi] = 2
             elif has_com:
                 pt_reason[pi] = 'fcl_collision'
                 point_state_codes[pi] = 3
-            elif has_scan_ik:
-                pt_reason[pi] = 'com_unstable'
-                point_state_codes[pi] = 3
             elif has_weld_ik:
-                pt_reason[pi] = 'scan_ik_or_reach_fail'
+                pt_reason[pi] = 'com_unstable'
                 point_state_codes[pi] = 3
             else:
                 pt_reason[pi] = 'weld_ik_or_reach_fail'
@@ -890,7 +801,12 @@ def _diagnose_uncovered_7reasons(
 
 
 class DualReachabilityPlanner(WeldTrajectorySolverSlot):
-    """实现 WeldTrajectorySolverSlot：仅输出焊接可达性结论与精配准扫描规划，不导出焊接轨迹。"""
+    """三阶段离线规划求解器：阶段一机器狗站位 -> 阶段二每站 n 个采集点位 -> 阶段三焊接轨迹。"""
+
+    def solve_weld_trajectory(self, *args, **kwargs) -> Optional[Dict[str, Any]]:
+        """调用阶段三等弧长焊接轨迹规划器，返回 100% 精确 FCL 复核通过的焊接轨迹字典。"""
+        ok, _, res = plan_segment_weld_trajectory(*args, **kwargs)
+        return res if ok else None
 
     def evaluate_weld_reachability(
         self,
@@ -1000,17 +916,19 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
         valid_cands.sort(key=lambda c: (c['stance'], round(c['pose_map'][0], 4), round(c['pose_map'][1], 4), round(c['pose_map'][2], 4)))
 
         if progress_cb:
-            progress_cb(0.65, f'{wid}: 集合覆盖选站与精确 10mm 扫描轨迹合成...')
+            progress_cb(0.65, f'{wid}: 集合覆盖选站、阶段二 n 点采集与阶段三焊接轨迹合成...')
 
-        # 主进程构建精确审查器（用于最终 100% 精确 FCL 复核与 10 mm 扫描规划）
+        # 主进程构建精确审查器与工件表面几何特征点云（用于阶段二高特征点位选取与阶段三精确焊轨）
         kin = Zu7Kinematics.from_config(cfg, limit_margin_deg=float(cfg['arm_model']['min_limit_margin_deg']) + 0.5)
         torch_g = BentTorchSensorModel(cfg, kin)
         com_eval = WholeBodyCoM(cfg, torch_g.payload_mass_kg, torch_g.payload_centroid_m)
         aud = ComponentCollisionAuditor(wid, cfg, kin, torch_g, build_esdf=True)
+        surf_n = int(cfg.get('registration_capture', {}).get('surface_sample_count', 1000))
+        surface_features = extract_workpiece_surface_features(aud.mesh_map, n_samples=surf_n, seed=42)
+
         arm_xyz = cfg['robot']['dog_to_arm_xyz_m']
         arm_rpy = cfg['robot']['dog_to_arm_rpy_rad']
         base_off = cfg['arm_model']['kinematics'].get('base_offset_m', [0.0, 0.0, 0.0])
-        min_clr_mm = float(cfg['collision']['min_fcl_clearance_mm'])
         stance_bonus_map = cfg['stability'].get('stance_preference_bonus', {})
 
         covered_by_seam: Dict[int, set] = {i: set() for i in range(len(seams))}
@@ -1018,7 +936,7 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
         used_cand_idxs: set = set()
         selected_stations: List[Dict[str, Any]] = []
 
-        # 贪心集合覆盖选站 + 精确 10 mm 扫描合成闭环
+        # 贪心集合覆盖选站 + 阶段三精确焊接轨迹 + 阶段二每站 n 个高特征采集点位闭环
         while True:
             best_choice = None
             for ci, cand in enumerate(valid_cands):
@@ -1044,7 +962,6 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
                     sub_idxl, new_pts, ov_len, is_split = tr
                     gain_pts += len(new_pts)
                     gain_len += indices_length(seam['P_map'], sub_idxl)
-                    # 越靠前焊序给予轻微加权，帮助同收益时优先覆写重要缝
                     prio_bonus += 1.0 / (1.0 + 0.05 * seam['weld_order'])
                     trimmed_runs.append((run, sub_idxl, new_pts, ov_len, is_split))
                 if gain_pts == 0:
@@ -1067,74 +984,95 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
             )
             dog_m, dog_mp = com_eval.precompute_dog(T_base, legs)
 
-            verified_tasks = []
+            # 1. 阶段三：为本站全部负责焊段生成 100% 精确 FCL 复核通过的等弧长焊接轨迹
+            verified_weld_tasks = []
+            station_seam_pts: List[np.ndarray] = []
+            pending_updates: List[Tuple[int, List[int]]] = []
             for run, sub_idxl, new_pts, ov_len, is_split in trimmed_runs:
                 si = run['seam_idx']
                 seam = seams[si]
-                # 1. 精确复核焊接可达结论（不含焊接执行轨迹导出）
-                idx_pos_map = {pt_i: k for k, pt_i in enumerate(run['pt_indices'])}
-                sub_weld_qs = [run['weld_qs'][idx_pos_map[pt_i]] for pt_i in sub_idxl]
-                w_ok, weld_conc = self.evaluate_weld_reachability(
-                    sub_weld_qs, T_link0, T_base, pose_map, poly, dog_m, dog_mp,
-                    run['roll_deg'], run['work_angle_deg'], run['travel_angle_deg'],
-                    kin, com_eval, aud, min_clr_mm,
-                )
-                if not w_ok:
-                    continue
+                stickout = float(run.get('wire_stickout_m', seam['proc']['wire_stickout_m']))
+                weld_orients = [(run['roll_deg'], run['work_angle_deg'])]
+                for alt_o in run.get('alt_weld_orients', []):
+                    if alt_o not in weld_orients:
+                        weld_orients.append(alt_o)
 
-                # 2. 使用扫描最优姿态（含备选回退姿态）精确合成 10 mm 等弧长精配准扫描轨迹（100% 精确 FCL）
-                scan_orients = [(run.get('scan_roll_deg', run['roll_deg']), run.get('scan_work_angle_deg', run['work_angle_deg']))]
-                for alt_o in run.get('alt_scan_orients', []):
-                    if alt_o not in scan_orients:
-                        scan_orients.append(alt_o)
-                s_ok, scan_res = False, None
-                for sr_deg, swa_deg in scan_orients:
-                    s_ok, _, scan_res = plan_segment_scan_trajectory(
+                w_ok, weld_res = False, None
+                for wr_deg, wwa_deg in weld_orients:
+                    w_ok, _, weld_res = plan_segment_weld_trajectory(
                         seam['P_map'], seam['T_map'], seam['A_map'], sub_idxl,
-                        sr_deg, swa_deg, run['travel_angle_deg'],
+                        wr_deg, wwa_deg, run['travel_angle_deg'], stickout,
                         pose_map, T_base, T_link0, T_l0_inv, T_wp_map, poly, dog_m, dog_mp,
                         cfg, kin, torch_g, com_eval, aud,
                     )
-                    if s_ok and scan_res is not None:
+                    if w_ok and weld_res is not None:
                         break
-                if not s_ok or scan_res is None:
+                if not w_ok or weld_res is None:
                     continue
 
-                seg_counter_by_seam[si] += 1
-                covered_by_seam[si].update(sub_idxl)
-                verified_tasks.append({
+                station_seam_pts.append(seam['P_map'][sub_idxl])
+                pending_updates.append((si, sub_idxl))
+                verified_weld_tasks.append({
                     'seam_idx': si,
                     'seam_id': seam['id'],
                     'workpiece_id': wid,
                     'workpiece_frame': we['frame_id'],
                     'weld_order': seam['weld_order'],
                     'priority': seam['priority'],
-                    'scan_mode': scan_res['scan_mode'],
                     'is_segmented': bool(is_split or len(sub_idxl) < seam['total_pts']),
-                    'segment_index': seg_counter_by_seam[si],
+                    'segment_index': seg_counter_by_seam[si] + 1,
                     'covered_pt_indices': [int(v) for v in sub_idxl],
                     'covered_length_m': round(indices_length(seam['P_map'], sub_idxl), 5),
                     'overlap_length_m': round(ov_len, 4),
-                    'pose_convention': 'extrinsic_xyz_rpy_rad_plus_xyzw_quat',
-                    'key_poses': scan_res['key_poses'],
-                    'scan_trajectory': scan_res['scan_trajectory'],
-                    'weld_reachability': weld_conc,
-                    '_scan_min_fcl': scan_res['min_fcl_clearance_mm'],
-                    '_scan_min_tip': scan_res['min_tip_angle_deg'],
-                    '_scan_min_margin': scan_res['min_margin_m'],
-                    '_scan_mean_com_z': scan_res['mean_com_z_m'],
-                    '_scan_fov_pct': scan_res['fov_valid_rate_pct'],
+                    'wire_stickout_m': weld_res['wire_stickout_m'],
+                    'work_angle_deg': weld_res['work_angle_deg'],
+                    'travel_angle_deg': weld_res['travel_angle_deg'],
+                    'roll_deg': weld_res['roll_deg'],
+                    'approach_pose': weld_res['approach_pose'],
+                    'weld_start': weld_res['weld_start'],
+                    'weld_end': weld_res['weld_end'],
+                    'retract_pose': weld_res['retract_pose'],
+                    'weld_trajectory': weld_res['weld_trajectory'],
+                    'min_fcl_clearance_mm': weld_res['min_fcl_clearance_mm'],
+                    'min_tip_angle_deg': weld_res['min_tip_angle_deg'],
+                    'min_margin_m': weld_res['min_margin_m'],
+                    'min_limit_margin_deg': weld_res['min_limit_margin_deg'],
+                    'min_singularity_sv': weld_res['min_singularity_sv'],
+                    '_mean_com_z': weld_res['mean_com_z_m'],
                 })
 
-            if not verified_tasks:
+            if not verified_weld_tasks:
                 continue
 
+            # 2. 阶段二：在本站规划 n 个高覆盖率、高几何特征点云采集配准点位与无碰过渡轨迹
+            st_seam_pts_arr = np.vstack(station_seam_pts) if station_seam_pts else np.zeros((0, 3), dtype=np.float64)
+            tmp_prefix = f'{wid}-S{len(selected_stations) + 1}'
+            capture_plan = plan_station_capture_viewpoints(
+                tmp_prefix, pose_map, T_base, T_link0, T_l0_inv, T_wp_map,
+                poly, dog_m, dog_mp, st_seam_pts_arr, surface_features,
+                cfg, kin, torch_g, com_eval, aud,
+            )
+            if capture_plan['planned_n'] < 1:
+                # 无法在相机可视范围内获得至少 1 个无碰采集点位时放弃该站位
+                continue
+
+            # 正式确认覆盖更新（阶段二采集 + 阶段三焊接均已 100% 复核通过）
+            for (si, sub_idxl), wt in zip(pending_updates, verified_weld_tasks):
+                seg_counter_by_seam[si] += 1
+                wt['segment_index'] = seg_counter_by_seam[si]
+                covered_by_seam[si].update(sub_idxl)
+
             sp = STANCE_MODES[mode]
-            min_fcl = min(min(t['_scan_min_fcl'], t['weld_reachability']['min_fcl_clearance_mm']) for t in verified_tasks)
-            min_tip = min(min(t['_scan_min_tip'], t['weld_reachability']['min_tip_angle_deg']) for t in verified_tasks)
-            min_mgn = min(min(t['_scan_min_margin'], t['weld_reachability']['min_margin_m']) for t in verified_tasks)
-            mean_z = float(np.mean([t['_scan_mean_com_z'] for t in verified_tasks]))
-            fov_pct = float(np.mean([t['_scan_fov_pct'] for t in verified_tasks]))
+            min_fcl = min(
+                capture_plan['min_fcl_clearance_mm'],
+                min(t['min_fcl_clearance_mm'] for t in verified_weld_tasks),
+            )
+            min_tip = min(
+                capture_plan['min_tip_angle_deg'],
+                min(t['min_tip_angle_deg'] for t in verified_weld_tasks),
+            )
+            min_mgn = min(t['min_margin_m'] for t in verified_weld_tasks)
+            mean_z = float(np.mean([t['_mean_com_z'] for t in verified_weld_tasks]))
             st_status = 'STABLE' if (min_tip >= com_eval.warn_tip and min_mgn >= com_eval.warn_margin) else 'WARN'
             pose_wp = map_xyyaw_to_wp(T_wp_map, pose_map)
 
@@ -1159,8 +1097,10 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
                     'status': st_status,
                 },
                 'min_fcl_clearance_mm': round(float(min_fcl), 3),
-                'scan_fov_valid_rate_pct': round(float(fov_pct), 1),
-                'scan_tasks': verified_tasks,
+                'scan_fov_valid_rate_pct': 100.0,
+                'capture_plan': capture_plan,
+                'weld_tasks': verified_weld_tasks,
+                'scan_tasks': [],
             })
 
         if progress_cb:

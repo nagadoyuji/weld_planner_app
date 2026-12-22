@@ -103,9 +103,21 @@ class ReplanRequest(BaseModel):
     )
     fov_hard_constraint: Optional[bool] = Field(default=None, description='是否将 IL-PF170 精配准视野无遮挡作为硬约束')
     enabled_stances: Optional[List[str]] = Field(default=None, min_length=1, description='允许使用的机器狗站姿列表')
-    scan_mode: Optional[ScanMode] = Field(default=None, description='精配准扫描模式')
+    scan_mode: Optional[ScanMode] = Field(default=None, description='精配准扫描模式（兼容字段）')
     scan_step_m: Optional[float] = Field(default=None, ge=0.002, le=0.100, description='扫描轨迹等弧长采样步距 (m)')
     scan_standoff_m: Optional[float] = Field(default=None, ge=0.127, le=0.253, description='精配准扫描工作距 (m)')
+    capture_num_viewpoints: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=12,
+        description='【阶段二用户输入参数 n】每站选取的高覆盖/高特征点云采集配准点位数',
+    )
+    weld_step_m: Optional[float] = Field(
+        default=None,
+        ge=0.002,
+        le=0.100,
+        description='【阶段三】机械臂焊接轨迹等弧长采样步距 (m)',
+    )
     min_segment_length_m: Optional[float] = Field(default=None, ge=0.005, le=0.200, description='最小有效焊段长度 (m)')
     overlap_length_m: Optional[float] = Field(default=None, ge=0.0, le=0.100, description='跨站接续搭接量 (m)')
     seam_order: Optional[List[str]] = Field(
@@ -203,6 +215,8 @@ class PlanComparisonResponse(BaseModel):
     target_workpieces: List[str]
     delta_stations: int
     delta_scan_tasks: int
+    delta_weld_tasks: int = 0
+    delta_capture_viewpoints: int = 0
     delta_transit_distance_m: float
     delta_all_full_seam_pct: float
     delta_all_len_pct: float

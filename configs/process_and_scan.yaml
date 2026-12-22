@@ -12,7 +12,24 @@
 config_version: "0.1.0-draft"
 
 # ------------------------------------------------------------------------------
-# 1. 到站精配准扫描参数（IL-PF170 线激光连续扫描为主，预留离散拍照模式）
+# 1. 阶段二：每站 n 个高覆盖/高特征点云采集配准规划参数（n 可在配置、API 与 Qt UI 输入）
+# ------------------------------------------------------------------------------
+registration_capture:
+  # 【用户输入参数 n】每个焊接站位选取的点云采集配准视点数量（默认 4，允许 1 ~ 12）
+  num_viewpoints: 4
+  # 工件表面均匀采样点数（用于评估几何特征显著度与相机视锥体覆盖率）
+  surface_sample_count: 1000
+  # 以本站负责焊缝包围盒为中心扩展的局部配准 ROI 半径（m）
+  local_roi_radius_m: 0.55
+  # 特征显著度（法向/曲率突变、筋板/拐角/焊缝周边）相对纯面积覆盖的权重 [0, 1]
+  feature_weight: 0.45
+  # 期望相邻采集点位最小观测角差（度，鼓励多角度视差提高配准精度）
+  min_view_angle_deg: 15.0
+  # 单采集点位点云采集驻留时间（s，用于耗时估算与 3D 演示节奏）
+  dwell_sec_per_view: 0.60
+
+# ------------------------------------------------------------------------------
+# 1b. 保留精配准扫描兼容参数（兼容既有扫描模式参数项与相机遮挡开关）
 # ------------------------------------------------------------------------------
 precision_scan:
   # 扫描模式："line_continuous"（主模式，整段等弧长连续扫缝）| "keyframe_snapshots"（预留）
@@ -55,8 +72,8 @@ welding_process:
   defaults:
     enabled: true                         # 是否纳入规划
     priority: 100                         # 焊序优先级（数值越小越靠前执行）
-    # 绕焊枪 Z 轴候选滚转角（度；0° 表示 IL-PF170 沿焊缝切向正前视）
-    roll_deg_candidates: [0.0, 15.0, -15.0, 45.0, -45.0, 90.0, -90.0, 180.0, 165.0, -165.0]
+    # 绕焊枪 Z 轴候选滚转角（度，覆盖全周 360° 避障与无线缆干涉姿态）
+    roll_deg_candidates: [0.0, 45.0, -45.0, 90.0, -90.0, 180.0]
     roll_angle_range_deg: null            # null 表示不限制；可锁如 [-20.0, 20.0] 强制前视
     # 工作倾角候选与允许窗口（度，绕焊缝切向偏转）
     work_angle_deg_candidates: [0.0, 12.0, -12.0]
@@ -75,7 +92,11 @@ welding_process:
     min_split_segment_length_m: 0.025     # 跨站拆分产生子段的最小有效长度（m）
     allow_short_full_seam: true           # 完整自然短缝本身短于阈值时是否允许保留
     overlap_length_m: 0.015               # 跨站接续时的起/收弧搭接量（m，覆盖率长度统计自动去重）
-    # 焊接可达性连续性门禁（rad）
+    # 焊接轨迹等弧长采样、进退偏置与连续性门禁（阶段三核心输出）
+    weld_step_m: 0.010                    # 焊接轨迹等弧长采样步距（m，默认 10 mm）
+    weld_speed_m_s: 0.015                 # 名义焊接线速度（m/s，用于估算施焊耗时）
+    weld_approach_offset_m: 0.060         # 焊前趋近位沿进枪法向抬升偏置（m）
+    weld_retract_offset_m: 0.060          # 收弧撤回位沿进枪法向抬升偏置（m）
     max_joint_step_rad: 0.45
     midpoint_fcl_step_rad: 0.20
 
@@ -107,29 +128,29 @@ welding_process:
 # 3. 离线选站求解器档位配置（全精度 vs UI 快速对比）
 # ------------------------------------------------------------------------------
 planner:
-  # 全精度基线档（按五档站姿精确分档退距，兼顾低姿探入悬挑边与高姿安全退距）
+  # 全精度基线档（狗背居中装臂：同步支持窄侧贴边 0.28m 侧停、跪伏悬挑 0.20m 探入与正前停站）
   full_precision:
-    candidate_spacing_m: 0.32             # 沿工件四边均匀采样间距（m）
+    candidate_spacing_m: 0.34             # 沿工件四边均匀采样间距（m）
     stance_dists_m:
-      kneel:       [0.34, 0.44, 0.58, 0.74]
-      crouch_lean: [0.48, 0.62, 0.78]
-      crouch:      [0.48, 0.62, 0.78]
-      lean_fwd:    [0.52, 0.66, 0.82]
-      stand:       [0.52, 0.66, 0.82]
-    candidate_dedup_xy_m: 0.07
-    candidate_dedup_yaw_rad: 0.18
-    workers: 4                            # spawn 多进程并行核数（兼顾速度与内存稳健性，自动裁剪至 CPU 核数）
+      kneel:       [0.20, 0.32, 0.50]
+      crouch_lean: [0.28, 0.44, 0.60]
+      crouch:      [0.28, 0.44, 0.60]
+      lean_fwd:    [0.28, 0.46, 0.62]
+      stand:       [0.28, 0.46, 0.62]
+    candidate_dedup_xy_m: 0.08
+    candidate_dedup_yaw_rad: 0.20
+    workers: 6                            # spawn 多进程并行核数（自动裁剪至 CPU 核数）
     astar_resolution_m: 0.10              # 2D 避障 A* 栅格分辨率（m）
   # 快速对比档（用于 Qt 客户端现场调参重算快速评估覆盖率趋势，保留全 5 档站姿与 100% 精确门禁）
   fast_preview:
     candidate_spacing_m: 0.55
     stance_dists_m:
-      kneel:       [0.38, 0.56]
-      crouch_lean: [0.54]
-      crouch:      [0.54]
-      lean_fwd:    [0.58]
-      stand:       [0.58]
+      kneel:       [0.22, 0.38]
+      crouch_lean: [0.28, 0.48]
+      crouch:      [0.28, 0.48]
+      lean_fwd:    [0.28, 0.50]
+      stand:       [0.28, 0.50]
     candidate_dedup_xy_m: 0.11
     candidate_dedup_yaw_rad: 0.22
-    workers: 4
+    workers: 6
     astar_resolution_m: 0.12

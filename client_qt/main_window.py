@@ -59,7 +59,7 @@ QPushButton#primaryBtn { background-color: #0284c7; border-color: #0ea5e9; color
 QPushButton#primaryBtn:hover { background-color: #0369a1; }
 QPushButton#accentBtn { background-color: #ea580c; border-color: #f97316; color: #ffffff; font-weight: 700; }
 QPushButton#accentBtn:hover { background-color: #c2410c; }
-QLineEdit, QComboBox, QDoubleSpinBox { background-color: #0b1220; border: 1px solid #334155; border-radius: 4px; padding: 4px 6px; color: #f8fafc; }
+QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox { background-color: #0b1220; border: 1px solid #334155; border-radius: 4px; padding: 4px 6px; color: #f8fafc; }
 QTableWidget, QTreeWidget { background-color: #0b1220; border: 1px solid #334155; alternate-background-color: #111c30; selection-background-color: #1d4ed8; }
 QHeaderView::section { background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; padding: 4px; }
 QTabWidget::pane { border: 1px solid #334155; border-radius: 4px; }
@@ -75,7 +75,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, initial_url: Optional[str] = None, auto_local: bool = False):
         super().__init__()
-        self.setWindowTitle('移动焊接机器人离线全局规划与精配准扫描系统（Q2B + JAKA Zu7 MVP v0.1）')
+        self.setWindowTitle('移动焊接机器人三阶段离线规划系统（Q2B + JAKA Zu7：导航 → 采集 → 焊接）')
         self.resize(1520, 920)
         self.setStyleSheet(DARK_QSS)
 
@@ -328,6 +328,10 @@ class MainWindow(QMainWindow):
         cfg_use['robot']['dog_to_arm_rpy_rad'] = list(cfg_def['robot']['dog_to_arm_rpy_rad'])
         cfg_use['arm_model']['real_total_mass_kg'] = float(cfg_def['arm_model']['real_total_mass_kg'])
         cfg_use['precision_scan']['scan_standoff_m'] = float(cfg_def['precision_scan']['scan_standoff_m'])
+        if 'registration_capture' in cfg_def:
+            cfg_use['registration_capture'] = dict(cfg_def['registration_capture'])
+        if 'laser_sensor' in cfg_def:
+            cfg_use['laser_sensor'] = dict(cfg_def['laser_sensor'])
         cfg_use['_hardware_mesh_dirs'] = dict(cfg_def.get('hardware_mesh_dirs', cfg_use.get('_hardware_mesh_dirs', {})))
         cfg_use['hardware_custom_cad'] = dict(cfg_def.get('hardware_custom_cad', cfg_use.get('hardware_custom_cad', {})))
         cfg_use['scene'] = dict(cfg_def['scene'])
@@ -427,9 +431,11 @@ class MainWindow(QMainWindow):
         active = ws.get('active_workpieces') or [w['workpiece_id'] for w in ws.get('workpieces', []) if w.get('enabled', True)]
         req = ReplanRequest(
             active_workpieces=active,
+            capture_num_viewpoints=int(self.right_panel.sp_capture_n.value()),
+            weld_step_m=round(float(self.right_panel.sp_weld_step_mm.value()) / 1000.0, 4),
             quality=PlannerQuality.FAST_PREVIEW,
             base_plan_id=self.current_plan.metadata.plan_id if self.current_plan else None,
-            note='按自定义 CAD 与调整后布局重算',
+            note=f'按自定义 CAD 与调整后布局重算 (n={int(self.right_panel.sp_capture_n.value())})',
         )
         self._on_replan_submitted(req)
 
@@ -495,7 +501,7 @@ class MainWindow(QMainWindow):
         self._pause()
         self.playback_mode = 'single_seam_scan'
         self.frames = frames
-        self.lbl_mode_badge.setText(f' 单缝扫描预览: {seam_id} ')
+        self.lbl_mode_badge.setText(f' 单缝预览（采集→焊接）: {seam_id} ')
         self.lbl_mode_badge.setStyleSheet('background:#431407; border:1px solid #f97316; color:#fdba74; border-radius:4px; padding:3px 8px; font-weight:700;')
         self._bind_frames(0)
         st_xy = (float(frames[0].dog6[0]), float(frames[0].dog6[1]))
@@ -533,7 +539,10 @@ class MainWindow(QMainWindow):
         if not self.frames:
             return
         for i, fr in enumerate(self.frames):
-            if fr.station_id == station_id and fr.phase in ('READY_APPROACH', 'FINE_SCAN', 'STATION_READY'):
+            if fr.station_id == station_id and fr.phase in (
+                'CAPTURE_MOVE', 'CAPTURE_SHOT', 'WELD_APPROACH', 'WELD_EXEC',
+                'READY_APPROACH', 'FINE_SCAN', 'STATION_READY',
+            ):
                 self._pause()
                 self.slider.setValue(i)
                 return
@@ -664,14 +673,14 @@ class MainWindow(QMainWindow):
         if not self.api or not self.current_plan:
             return
         pid = self.current_plan.metadata.plan_id
-        path, _ = QFileDialog.getSaveFileName(self, '导出在线任务包 JSON', f'mission_plan_zu7_{pid}.json', 'JSON (*.json)')
+        path, _ = QFileDialog.getSaveFileName(self, '导出三阶段精简任务包 JSON', f'mission_handoff_zu7_{pid}.json', 'JSON (*.json)')
         if not path:
             return
         try:
             data = self.api.export_json_bytes(pid)
             with open(path, 'wb') as f:
                 f.write(data)
-            QMessageBox.information(self, '导出成功', f'已保存标准化任务包：\n{path}')
+            QMessageBox.information(self, '导出成功', f'已保存三阶段精简带注释团队交付任务包：\n{path}')
         except Exception as exc:
             QMessageBox.warning(self, '导出失败', str(exc))
 

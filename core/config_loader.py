@@ -322,6 +322,14 @@ def load_app_config(
         'stability': hw['stability'],
         'collision': hw['collision'],
         'scene': sc,
+        'registration_capture': pr.get('registration_capture', {
+            'num_viewpoints': 4,
+            'surface_sample_count': 1000,
+            'local_roi_radius_m': 0.90,
+            'feature_weight': 0.45,
+            'min_view_angle_deg': 15.0,
+            'dwell_sec_per_view': 0.60,
+        }),
         'precision_scan': pr['precision_scan'],
         'welding_process': pr['welding_process'],
         'planner': pr['planner'],
@@ -384,7 +392,17 @@ def apply_replan_overrides(base_cfg: Dict[str, Any], req: ReplanRequest) -> Dict
         t_cfg['xyz_m'] = xyz
         t_cfg['rpy_deg'] = rpy
 
-    # 3. 精配准扫描与 FOV 约束覆写
+    # 3. 阶段二每站采集点位数 n 与扫描/视野约束覆写
+    rc = cfg.setdefault('registration_capture', {
+        'num_viewpoints': 4,
+        'surface_sample_count': 1000,
+        'local_roi_radius_m': 0.90,
+        'feature_weight': 0.45,
+        'min_view_angle_deg': 15.0,
+        'dwell_sec_per_view': 0.60,
+    })
+    if req.capture_num_viewpoints is not None:
+        rc['num_viewpoints'] = max(1, min(12, int(req.capture_num_viewpoints)))
     ps = cfg['precision_scan']
     if req.fov_hard_constraint is not None:
         ps['fov_hard_constraint'] = bool(req.fov_hard_constraint)
@@ -399,8 +417,10 @@ def apply_replan_overrides(base_cfg: Dict[str, Any], req: ReplanRequest) -> Dict
     if req.enabled_stances:
         cfg['stability']['enabled_stances'] = list(req.enabled_stances)
 
-    # 5. 焊接工艺分段与焊缝顺序覆写
+    # 5. 焊接工艺分段、焊接轨迹步距与焊缝顺序覆写
     wp_proc = cfg['welding_process']
+    if req.weld_step_m is not None:
+        wp_proc['defaults']['weld_step_m'] = float(req.weld_step_m)
     if req.min_segment_length_m is not None:
         wp_proc['defaults']['min_segment_length_m'] = float(req.min_segment_length_m)
     if req.overlap_length_m is not None:
