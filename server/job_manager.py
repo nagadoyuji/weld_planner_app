@@ -29,6 +29,7 @@ from core.config_loader import (
     resolve_app_path,
 )
 from core.dual_reach_planner import get_workpiece_seams_raw
+from core.nav2d import detect_scene_layout_warnings
 from core.pipeline import compare_mission_plans, reorder_existing_plan, run_mission_pipeline
 from shared.config_models import (
     CadUploadResult,
@@ -130,13 +131,21 @@ class PlanningJobManager:
     # ==========================================================================
 
     def get_workspace_state(self) -> Dict[str, Any]:
-        """返回前端可编辑的完整工作区 CAD 资产、外参与 6-DoF 位姿状态。"""
+        """返回前端可编辑的完整工作区 CAD 资产、外参、多工件顺序、6-DoF 位姿与布局碰撞预警。"""
         with self._lock:
             cfg = self.base_cfg
-            active_set = set(cfg['scene'].get('workpiece_order', []))
+            active_order = list(cfg['scene'].get('workpiece_order', []))
+            active_set = set(active_order)
+            # 严格按当前多工件作业顺序输出（启用工件按 workpiece_order 在前，未启用工件在后）
+            ordered_wids = [w for w in active_order if w in cfg['scene']['workpieces']]
+            for wid in cfg['scene']['workpieces'].keys():
+                if wid not in ordered_wids:
+                    ordered_wids.append(wid)
+
             seams_raw = load_merged_seams_raw(cfg)
             wp_items = []
-            for wid, wp_cfg in cfg['scene']['workpieces'].items():
+            for ord_i, wid in enumerate(ordered_wids, start=1):
+                wp_cfg = cfg['scene']['workpieces'][wid]
                 we = cfg['_wp_derived'][wid]
                 seams_preview_wp = []
                 try:
@@ -154,6 +163,7 @@ class PlanningJobManager:
                 except Exception:
                     scnt = 0
                 wp_items.append({
+                    'order_index': ord_i,
                     'workpiece_id': wid,
                     'label': we['label'],
                     'enabled': wid in active_set,
@@ -167,6 +177,8 @@ class PlanningJobManager:
                     'scale': round(float(we['scale']), 5),
                     'bbox_min_wp_m': [round(float(v), 5) for v in we['bbox_min_wp_m']],
                     'bbox_max_wp_m': [round(float(v), 5) for v in we['bbox_max_wp_m']],
+                    'wp_obb': [round(float(v), 5) for v in we['wp_obb']],
+                    'z_bounds_map': [round(float(v), 5) for v in we['z_bounds_map']],
                     'enable_workstand': bool(we.get('enable_workstand', False)),
                     'stand_footprint_xy_m': [round(float(v), 4) for v in wp_cfg.get('stand_footprint_xy_m', [0.0, 0.0])],
                     'stand_size_xyz_m': [round(float(v), 4) for v in we['stand_size_xyz_m']],
@@ -185,11 +197,16 @@ class PlanningJobManager:
                     'scale': round(float(o['scale']), 5),
                     'center_xyz_m': [round(float(v), 5) for v in o['center_xyz_m']],
                     'size_xyz_m': [round(float(v), 5) for v in o['size_xyz_m']],
+                    'obb_2d': [round(float(v), 5) for v in o['obb_2d']],
+                    'z_bounds_map': [round(float(v), 5) for v in o['z_bounds_map']],
                     'matrix_4x4': o['matrix_4x4'],
                     'color_hex': o['color_hex'],
                 }
                 for o in cfg.get('_env_derived', [])
             ]
+
+            dog_min_gap = float(cfg['collision'].get('dog_safe_radius_m', 0.58))
+            layout_warnings = detect_scene_layout_warnings(wp_items, env_items, dog_min_gap_m=dog_min_gap)
 
             return {
                 'asset_mode': cfg.get('_asset_mode', 'local_real'),
@@ -209,6 +226,7 @@ class PlanningJobManager:
                 },
                 'workpieces': wp_items,
                 'environment_obstacles': env_items,
+                'layout_warnings': layout_warnings,
             }
 
     def upload_cad_asset(
@@ -395,6 +413,29 @@ class PlanningJobManager:
                     order.append(wid)
                 elif (not upd.enabled) and wid in order and len(order) > 1:
                     order.remove(wid)
+            rebuild_scene_derived(self.base_cfg, self.app_root)
+            return self.get_workspace_state()
+
+    def reorder_workpieces(self, new_order: List[str]) -> Dict[str, Any]:
+        """调整多工件作业先后顺序（同时重排已启用工件执行序与工作区列表展示序）。"""
+        with self._lock:
+            wps = self.base_cfg['scene']['workpieces']
+            unknown = [w for w in new_order if w not in wps]
+            if unknown:
+                raise KeyError(f'包含未知工件 ID: {unknown}')
+            dedup: List[str] = []
+            for w in new_order:
+                if w not in dedup:
+                    dedup.append(w)
+            # 1. 重排 workpieces 字典顺序以保持前端表格视觉顺序一致
+            full_order = list(dedup) + [w for w in wps.keys() if w not in dedup]
+            self.base_cfg['scene']['workpieces'] = {w: wps[w] for w in full_order}
+            # 2. 更新激活工件执行顺序 workpiece_order（保留原有启用集合，按新顺序排列）
+            enabled_set = set(self.base_cfg['scene'].get('workpiece_order', []))
+            new_active = [w for w in full_order if w in enabled_set]
+            if not new_active:
+                new_active = [full_order[0]]
+            self.base_cfg['scene']['workpiece_order'] = new_active
             rebuild_scene_derived(self.base_cfg, self.app_root)
             return self.get_workspace_state()
 

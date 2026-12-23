@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.nav2d import detect_scene_layout_warnings
 from shared.config_models import (
     EnvironmentObstacleCreateBox,
     EnvironmentObstacleTransformUpdate,
@@ -57,12 +58,14 @@ class WorkspaceAssetsPanel(QWidget):
     delete_env_requested = Signal(str)
     reset_workspace_requested = Signal()
 
-    # 实时 3D 预览信号（修改数值立即刷新 3D 矩阵，不等待后端）
+    # 实时 3D 预览与布局碰撞预警信号（修改数值立即刷新 3D 矩阵并检测多工件/障碍碰撞）
     workpiece_preview_changed = Signal(str, list, list, float)                 # wid, xyz, rpy_deg, scale
     env_preview_changed = Signal(str, list, list, float, list, bool)           # oid, xyz, rpy_deg, scale, size_xyz, enabled
+    layout_warnings_changed = Signal(list, list)                               # warnings_list, colliding_ids
 
     # 持久化提交到后端与快速重算信号
     workpiece_transform_commit = Signal(str, object)          # wid, WorkpieceTransformUpdate
+    workpiece_order_commit = Signal(list)                     # List[str] 新多工件作业先后顺序
     env_transform_commit = Signal(str, object)                # oid, EnvironmentObstacleTransformUpdate
     hardware_transform_commit = Signal(object)                # HardwareTransformUpdate
     quick_replan_requested = Signal()
@@ -70,8 +73,11 @@ class WorkspaceAssetsPanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._ws_state: Optional[Dict[str, Any]] = None
+        self._wp_order: List[str] = []
         self._wp_by_id: Dict[str, Dict[str, Any]] = {}
         self._env_by_id: Dict[str, Dict[str, Any]] = {}
+        self._last_warnings: List[Dict[str, Any]] = []
+        self._dog_min_gap_m: float = 0.58
         self._loading = False
 
         outer = QVBoxLayout(self)
@@ -82,11 +88,16 @@ class WorkspaceAssetsPanel(QWidget):
         lay = QVBoxLayout(inner)
         lay.setSpacing(8)
 
-        # 顶部资产模式指示条
+        # 顶部资产模式指示条与实时多工件/障碍碰撞警告条
         self.lbl_asset_mode = QLabel('资产状态：等待连接后端...')
         self.lbl_asset_mode.setWordWrap(True)
         self.lbl_asset_mode.setStyleSheet('padding:6px; border-radius:5px; background:#1e293b; color:#38bdf8; font-weight:600;')
         lay.addWidget(self.lbl_asset_mode)
+
+        self.lbl_collision_warn = QLabel('')
+        self.lbl_collision_warn.setWordWrap(True)
+        self.lbl_collision_warn.setVisible(False)
+        lay.addWidget(self.lbl_collision_warn)
 
         # ======================================================================
         # 1. 硬件 CAD 替换与安装外参微调
@@ -136,19 +147,27 @@ class WorkspaceAssetsPanel(QWidget):
         wp_box = QGroupBox('② 工件 CAD 上传、替换与 6-DoF 实时调位')
         wp_l = QVBoxLayout(wp_box)
 
-        self.tbl_wps = QTableWidget(0, 4)
-        self.tbl_wps.setHorizontalHeaderLabels(['ID', '名称', '焊缝', '启用'])
+        self.tbl_wps = QTableWidget(0, 5)
+        self.tbl_wps.setHorizontalHeaderLabels(['顺序', 'ID', '名称', '焊缝', '启用'])
         self.tbl_wps.setSelectionBehavior(QTableWidget.SelectRows)
         self.tbl_wps.setSelectionMode(QTableWidget.SingleSelection)
         self.tbl_wps.setEditTriggers(QTableWidget.NoEditTriggers)
         self.tbl_wps.verticalHeader().setVisible(False)
-        self.tbl_wps.setMaximumHeight(110)
+        self.tbl_wps.setMaximumHeight(115)
         wh = self.tbl_wps.horizontalHeader()
         wh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        wh.setSectionResizeMode(1, QHeaderView.Stretch)
-        wh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        wh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        wh.setSectionResizeMode(2, QHeaderView.Stretch)
         wh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        wh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         wp_l.addWidget(self.tbl_wps)
+
+        wp_ord_btns = QHBoxLayout()
+        self.btn_wp_up = QPushButton('多工件顺序：上移 ↑')
+        self.btn_wp_down = QPushButton('多工件顺序：下移 ↓')
+        wp_ord_btns.addWidget(self.btn_wp_up)
+        wp_ord_btns.addWidget(self.btn_wp_down)
+        wp_l.addLayout(wp_ord_btns)
 
         wp_btns = QHBoxLayout()
         self.btn_add_wp = QPushButton('+ 上传新工件')
@@ -262,6 +281,8 @@ class WorkspaceAssetsPanel(QWidget):
         self.btn_upload_hw.clicked.connect(self._on_upload_hw)
         self.btn_apply_hw.clicked.connect(self._on_apply_hw)
         self.tbl_wps.itemSelectionChanged.connect(self._on_wp_selected)
+        self.btn_wp_up.clicked.connect(lambda: self._move_wp_order(-1))
+        self.btn_wp_down.clicked.connect(lambda: self._move_wp_order(+1))
         self.btn_add_wp.clicked.connect(lambda: self._on_upload_wp(replace=False))
         self.btn_rep_wp.clicked.connect(lambda: self._on_upload_wp(replace=True))
         self.btn_up_seams.clicked.connect(self._on_upload_seams)
@@ -269,6 +290,7 @@ class WorkspaceAssetsPanel(QWidget):
         self.btn_commit_wp.clicked.connect(self._on_commit_wp)
         for sp in (self.sp_wp_x, self.sp_wp_y, self.sp_wp_z, self.sp_wp_r, self.sp_wp_p, self.sp_wp_yaw, self.sp_wp_scale):
             sp.valueChanged.connect(self._emit_wp_preview)
+        self.chk_wp_en.toggled.connect(self._emit_wp_preview)
 
         self.tbl_envs.itemSelectionChanged.connect(self._on_env_selected)
         self.btn_add_env_cad.clicked.connect(self._on_upload_env)
@@ -308,9 +330,10 @@ class WorkspaceAssetsPanel(QWidget):
         self.sp_arm_yaw.setValue(float(ayaw))
         self.sp_arm_mass.setValue(float(hm.get('arm_real_total_mass_kg', 22.0)))
 
-        # 刷新工件表
+        # 刷新工件表（显示多工件执行顺序 #1, #2, ...）
         prev_wid = self._selected_wp_id()
         wps = ws.get('workpieces', [])
+        self._wp_order = [w['workpiece_id'] for w in wps]
         self._wp_by_id = {w['workpiece_id']: w for w in wps}
         self.tbl_wps.blockSignals(True)
         self.tbl_wps.setRowCount(len(wps))
@@ -319,14 +342,17 @@ class WorkspaceAssetsPanel(QWidget):
             wid = w['workpiece_id']
             if wid == prev_wid:
                 sel_r = r
+            ord_idx = int(w.get('order_index', r + 1))
+            it_ord = QTableWidgetItem(f'#{ord_idx}')
+            it_ord.setData(Qt.UserRole, wid)
+            it_ord.setTextAlignment(Qt.AlignCenter)
             it0 = QTableWidgetItem(wid)
-            it0.setData(Qt.UserRole, wid)
             it1 = QTableWidgetItem(str(w.get('label', wid)))
             it2 = QTableWidgetItem(str(w.get('seam_count', 0)))
             it2.setTextAlignment(Qt.AlignCenter)
             it3 = QTableWidgetItem('✓' if w.get('enabled', True) else '—')
             it3.setTextAlignment(Qt.AlignCenter)
-            for c, it in enumerate((it0, it1, it2, it3)):
+            for c, it in enumerate((it_ord, it0, it1, it2, it3)):
                 self.tbl_wps.setItem(r, c, it)
         self.tbl_wps.blockSignals(False)
         if wps:
@@ -360,6 +386,118 @@ class WorkspaceAssetsPanel(QWidget):
             self._populate_env_spins(envs[sel_e]['obstacle_id'])
 
         self._loading = False
+        self._apply_warnings_ui(ws.get('layout_warnings', []) or [])
+
+    def set_dog_min_gap_m(self, gap_m: float) -> None:
+        """同步机器狗避障安全半径（用于实时通道过窄检测阈值）。"""
+        self._dog_min_gap_m = max(0.30, float(gap_m))
+        if self._wp_by_id:
+            self._evaluate_live_layout_warnings()
+
+    def has_blocking_collision(self) -> bool:
+        """当前布局是否存在 3D 重叠碰撞（severity=='error'）。"""
+        return any(w.get('severity') == 'error' for w in self._last_warnings)
+
+    def current_collision_messages(self) -> List[str]:
+        return [str(w.get('message', '')) for w in self._last_warnings if w.get('severity') == 'error']
+
+    def _apply_warnings_ui(self, warnings: List[Dict[str, Any]]) -> None:
+        self._last_warnings = list(warnings or [])
+        colliding_ids: List[str] = []
+        for w in self._last_warnings:
+            if w.get('severity') == 'error':
+                for item_id in w.get('ids', []):
+                    if item_id not in colliding_ids:
+                        colliding_ids.append(item_id)
+
+        if not self._last_warnings:
+            self.lbl_collision_warn.setVisible(False)
+            self.lbl_collision_warn.setText('')
+        else:
+            has_err = any(w.get('severity') == 'error' for w in self._last_warnings)
+            lines = [('✖ ' if w.get('severity') == 'error' else '▲ ') + str(w.get('message', '')) for w in self._last_warnings[:4]]
+            if len(self._last_warnings) > 4:
+                lines.append(f'… 另有 {len(self._last_warnings) - 4} 条布局提醒')
+            self.lbl_collision_warn.setText('\n'.join(lines))
+            if has_err:
+                self.lbl_collision_warn.setStyleSheet(
+                    'padding:7px; border-radius:5px; background:#7f1d1d; border:1px solid #ef4444; color:#fecaca; font-weight:700;'
+                )
+            else:
+                self.lbl_collision_warn.setStyleSheet(
+                    'padding:7px; border-radius:5px; background:#78350f; border:1px solid #f59e0b; color:#fde68a; font-weight:600;'
+                )
+            self.lbl_collision_warn.setVisible(True)
+        self.layout_warnings_changed.emit(self._last_warnings, colliding_ids)
+
+    def _evaluate_live_layout_warnings(self) -> None:
+        """按界面当前微调框瞬时位姿实时检测多工件与环境障碍 3D 碰撞及通道过窄。"""
+        if not self._wp_by_id:
+            return
+        sel_wid = self._selected_wp_id()
+        sel_oid = self._selected_env_id()
+        live_wps = []
+        for wid in self._wp_order:
+            w = self._wp_by_id.get(wid)
+            if not w:
+                continue
+            item = {
+                'workpiece_id': wid,
+                'label': w.get('label', wid),
+                'enabled': w.get('enabled', True),
+                'xyz_m': list(w.get('xyz_m', [0.0, 0.0, 0.45])),
+                'rpy_deg': list(w.get('rpy_deg', [0.0, 0.0, 0.0])),
+                'bbox_min_wp_m': list(w.get('bbox_min_wp_m', [-0.5, -0.5, 0.0])),
+                'bbox_max_wp_m': list(w.get('bbox_max_wp_m', [0.5, 0.5, 0.2])),
+                '_preview_scale_ratio': 1.0,
+            }
+            if wid == sel_wid:
+                orig_s = max(1e-6, float(w.get('scale', 1.0)))
+                item['xyz_m'] = [float(self.sp_wp_x.value()), float(self.sp_wp_y.value()), float(self.sp_wp_z.value())]
+                item['rpy_deg'] = [float(self.sp_wp_r.value()), float(self.sp_wp_p.value()), float(self.sp_wp_yaw.value())]
+                item['enabled'] = self.chk_wp_en.isChecked()
+                item['_preview_scale_ratio'] = float(self.sp_wp_scale.value()) / orig_s
+            live_wps.append(item)
+
+        live_envs = []
+        for oid, e in self._env_by_id.items():
+            item = {
+                'obstacle_id': oid,
+                'name': e.get('name', oid),
+                'kind': e.get('kind', 'box'),
+                'enabled': e.get('enabled', True),
+                'xyz_m': list(e.get('xyz_m', [0.0, 0.0, 0.5])),
+                'center_xyz_m': list(e.get('center_xyz_m', e.get('xyz_m', [0.0, 0.0, 0.5]))),
+                'rpy_deg': list(e.get('rpy_deg', [0.0, 0.0, 0.0])),
+                'size_xyz_m': list(e.get('size_xyz_m', [0.4, 0.4, 1.0])),
+                'scale': float(e.get('scale', 1.0)),
+            }
+            if oid == sel_oid:
+                xyz_e = [float(self.sp_env_x.value()), float(self.sp_env_y.value()), float(self.sp_env_z.value())]
+                item['xyz_m'] = xyz_e
+                item['center_xyz_m'] = xyz_e
+                item['rpy_deg'] = [float(self.sp_env_r.value()), float(self.sp_env_p.value()), float(self.sp_env_yaw.value())]
+                item['size_xyz_m'] = [float(self.sp_env_lx.value()), float(self.sp_env_ly.value()), float(self.sp_env_lz.value())]
+                item['scale'] = float(self.sp_env_scale.value())
+                item['enabled'] = self.chk_env_en.isChecked()
+            live_envs.append(item)
+
+        warns = detect_scene_layout_warnings(live_wps, live_envs, dog_min_gap_m=self._dog_min_gap_m)
+        self._apply_warnings_ui(warns)
+
+    def _move_wp_order(self, delta: int) -> None:
+        """调整选中工件在多工件作业序列中的先后顺序（上移/下移）并同步到服务端。"""
+        wid = self._selected_wp_id()
+        if not wid or wid not in self._wp_order:
+            return
+        idx = self._wp_order.index(wid)
+        dst = idx + int(delta)
+        if dst < 0 or dst >= len(self._wp_order):
+            return
+        new_order = list(self._wp_order)
+        new_order[idx], new_order[dst] = new_order[dst], new_order[idx]
+        self._wp_order = new_order
+        self.workpiece_order_commit.emit(new_order)
 
     def _selected_wp_id(self) -> Optional[str]:
         r = self.tbl_wps.currentRow()
@@ -477,6 +615,7 @@ class WorkspaceAssetsPanel(QWidget):
         xyz = [float(self.sp_wp_x.value()), float(self.sp_wp_y.value()), float(self.sp_wp_z.value())]
         rpy = [float(self.sp_wp_r.value()), float(self.sp_wp_p.value()), float(self.sp_wp_yaw.value())]
         self.workpiece_preview_changed.emit(wid, xyz, rpy, float(self.sp_wp_scale.value()))
+        self._evaluate_live_layout_warnings()
 
     def _on_commit_wp(self) -> None:
         wid = self._selected_wp_id()
@@ -524,6 +663,7 @@ class WorkspaceAssetsPanel(QWidget):
         rpy = [float(self.sp_env_r.value()), float(self.sp_env_p.value()), float(self.sp_env_yaw.value())]
         sz = [float(self.sp_env_lx.value()), float(self.sp_env_ly.value()), float(self.sp_env_lz.value())]
         self.env_preview_changed.emit(oid, xyz, rpy, float(self.sp_env_scale.value()), sz, self.chk_env_en.isChecked())
+        self._evaluate_live_layout_warnings()
 
     def _on_commit_env(self) -> None:
         oid = self._selected_env_id()

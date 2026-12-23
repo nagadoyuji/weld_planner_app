@@ -32,6 +32,12 @@ class WorkpieceTransformUpdate(BaseModel):
     stand_footprint_xy_m: Optional[List[float]] = Field(default=None, min_length=2, max_length=2, description='内缩支撑工装台平面尺寸 [Lx, Ly] (m)')
 
 
+class WorkpieceOrderUpdate(BaseModel):
+    """调整多工件作业先后顺序请求。"""
+
+    workpiece_order: List[str] = Field(..., min_length=1, description='按作业先后排列的工件 ID 列表')
+
+
 class EnvironmentObstacleCreateBox(BaseModel):
     """新增参数化环境障碍盒（如立柱、护栏、工装台、墙体）。"""
 
@@ -120,6 +126,11 @@ class ReplanRequest(BaseModel):
     )
     min_segment_length_m: Optional[float] = Field(default=None, ge=0.005, le=0.200, description='最小有效焊段长度 (m)')
     overlap_length_m: Optional[float] = Field(default=None, ge=0.0, le=0.100, description='跨站接续搭接量 (m)')
+    min_fcl_clearance_mm: Optional[float] = Field(default=None, ge=1.0, le=30.0, description='17 部件精确 FCL 最小碰撞安全间隙 (mm)')
+    min_tip_angle_deg: Optional[float] = Field(default=None, ge=10.0, le=35.0, description='整机 3D 重心最小抗倾覆稳定角门禁 (度)')
+    min_com_margin_m: Optional[float] = Field(default=None, ge=0.02, le=0.20, description='质心投影到足端支撑多边形边界最小安全裕度 (m)')
+    min_limit_margin_deg: Optional[float] = Field(default=None, ge=1.0, le=20.0, description='机械臂关节软限位安全裕度 (度)')
+    dog_safe_radius_m: Optional[float] = Field(default=None, ge=0.35, le=0.90, description='机器狗 2D A* 避障与转向安全半径 (m)')
     seam_order: Optional[List[str]] = Field(
         default=None,
         description='显式指定的焊缝焊接先后顺序列表（排在越前面优先级越高）',
@@ -225,3 +236,7 @@ class PlanComparisonResponse(BaseModel):
     reason_deltas_seams: Dict[str, int]
     base_summary: Dict[str, Any]
     target_summary: Dict[str, Any]
+    per_workpiece_deltas: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict,
+        description='多工件逐工件前后覆盖率、站位与任务量对比明细',
+    )

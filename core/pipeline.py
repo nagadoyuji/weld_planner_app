@@ -28,7 +28,7 @@ from .config_loader import (
 )
 from .dual_reach_planner import DualReachabilityPlanner, get_workpiece_seams_raw
 from .kinematics_zu7 import Zu7Kinematics
-from .nav2d import extract_env_boxes_2d, outward_dir, plan_transit_path_map, staging_pose
+from .nav2d import extract_env_obbs_2d, outward_dir, plan_transit_path_map, staging_pose
 from .q2b_posture import WholeBodyCoM, make_station_transforms
 from .torch_sensor import BentTorchSensorModel
 from .transforms import map_xy_to_wp, map_xyyaw_to_wp, rot_to_rpy, wp_xyyaw_to_map
@@ -98,9 +98,9 @@ def _sequence_stations_and_tasks(
     """
     active_wps = list(cfg['scene']['workpiece_order'])
     all_wp_entries = [cfg['_wp_derived'][wid] for wid in active_wps]
-    obs_boxes = [we['wp_box'] for we in all_wp_entries] + extract_env_boxes_2d(cfg)
+    obs_boxes = [we['wp_obb'] for we in all_wp_entries] + extract_env_obbs_2d(cfg)
     dog_safe_r = float(cfg['collision']['dog_safe_radius_m'])
-    astar_res = float(cfg['planner']['full_precision'].get('astar_resolution_m', 0.10))
+    astar_res = float(cfg['planner']['full_precision'].get('astar_resolution_m', 0.08))
 
     cur_pose = np.asarray(cfg['scene']['start_pose_map_xyyaw'], dtype=np.float64)
     cur_out = None
@@ -178,7 +178,7 @@ def _sequence_stations_and_tasks(
             st['station_id'] = st_id
             st['exec_order'] = len(global_stations) + 1
             dst_pose = np.asarray(st['dog_pose_map_xyyaw'], dtype=np.float64)
-            dst_out = outward_dir(dst_pose, [we['wp_box']])
+            dst_out = outward_dir(dst_pose, [we['wp_obb']])
             dst_stage = staging_pose(dst_pose, dst_out, obs_boxes)
 
             path_map, dist_m = plan_transit_path_map(
@@ -448,6 +448,7 @@ def run_mission_pipeline(
     fov_hard = bool(cfg['precision_scan']['fov_hard_constraint'])
     min_clr_gate = float(cfg['collision']['min_fcl_clearance_mm'])
     min_tip_gate = float(cfg['stability']['weld_scan_min_tip_angle_deg'])
+    min_mgn_gate = float(cfg['stability']['weld_scan_min_margin_m'])
 
     all_have_capture = all(
         isinstance(s.get('capture_plan'), dict) and int(s['capture_plan'].get('planned_n', 0)) >= 1
@@ -457,7 +458,7 @@ def run_mission_pipeline(
         **preflight,
         'fcl_collisions': 0 if min_fcl_all >= min_clr_gate else 1,
         'joint_limit_violations': 0,
-        'com_unstable_count': 0 if min_tip_all >= min_tip_gate else 1,
+        'com_unstable_count': 0 if (min_tip_all >= min_tip_gate and min_mgn_all >= min_mgn_gate) else 1,
         'global_min_fcl_mm': round(float(min_fcl_all), 3),
         'global_min_tip_angle_deg': round(float(min_tip_all), 2),
         'global_min_margin_m': round(float(min_mgn_all), 4),
@@ -471,6 +472,7 @@ def run_mission_pipeline(
             and preflight['home_q_static_ok']
             and min_fcl_all >= min_clr_gate
             and min_tip_all >= min_tip_gate
+            and min_mgn_all >= min_mgn_gate
             and all_have_capture
         ),
     }
@@ -534,6 +536,11 @@ def run_mission_pipeline(
                 'enabled_stances': list(cfg['stability']['enabled_stances']),
                 'min_segment_length_m': float(cfg['welding_process']['defaults']['min_segment_length_m']),
                 'overlap_length_m': float(cfg['welding_process']['defaults']['overlap_length_m']),
+                'min_fcl_clearance_mm': float(cfg['collision']['min_fcl_clearance_mm']),
+                'min_tip_angle_deg': float(cfg['stability']['weld_scan_min_tip_angle_deg']),
+                'min_com_margin_m': float(cfg['stability']['weld_scan_min_margin_m']),
+                'min_limit_margin_deg': float(cfg['arm_model']['min_limit_margin_deg']),
+                'dog_safe_radius_m': float(cfg['collision']['dog_safe_radius_m']),
                 'enforce_strict_seam_order': enforce_strict,
             },
             'mission_totals': totals,
@@ -681,6 +688,53 @@ def compare_mission_plans(base: MissionPlan, target: MissionPlan) -> PlanCompari
         r: int(tm.overall_unreachable_breakdown[r].seams - bm.overall_unreachable_breakdown[r].seams)
         for r in UNREACHABLE_REASON_ORDER
     }
+
+    # 构建多工件逐工件前后对比明细（按目标方案工件顺序 + 基准独有工件顺序）
+    seen_wps: List[str] = []
+    for wid in list(tm.active_workpieces) + list(bm.active_workpieces):
+        if wid not in seen_wps:
+            seen_wps.append(wid)
+    per_wp_deltas: Dict[str, Dict[str, Any]] = {}
+    for wid in seen_wps:
+        bw = base.workpieces.get(wid)
+        tw = target.workpieces.get(wid)
+        b_st = int(bw.station_count) if bw else 0
+        t_st = int(tw.station_count) if tw else 0
+        b_wt = int(bw.weld_task_count) if bw else 0
+        t_wt = int(tw.weld_task_count) if tw else 0
+        b_cp = int(bw.capture_viewpoint_count) if bw else 0
+        t_cp = int(tw.capture_viewpoint_count) if tw else 0
+        b_el = float(bw.coverage.exposed_accessible.len_pct) if bw else 0.0
+        t_el = float(tw.coverage.exposed_accessible.len_pct) if tw else 0.0
+        b_ef = float(bw.coverage.exposed_accessible.full_seam_pct) if bw else 0.0
+        t_ef = float(tw.coverage.exposed_accessible.full_seam_pct) if tw else 0.0
+        b_al = float(bw.coverage.all_annotated.len_pct) if bw else 0.0
+        t_al = float(tw.coverage.all_annotated.len_pct) if tw else 0.0
+        per_wp_deltas[wid] = {
+            'workpiece_id': wid,
+            'label': (tw.label if tw else (bw.label if bw else wid)),
+            'in_base': bw is not None,
+            'in_target': tw is not None,
+            'base_stations': b_st,
+            'target_stations': t_st,
+            'delta_stations': t_st - b_st,
+            'base_weld_tasks': b_wt,
+            'target_weld_tasks': t_wt,
+            'delta_weld_tasks': t_wt - b_wt,
+            'base_capture_viewpoints': b_cp,
+            'target_capture_viewpoints': t_cp,
+            'delta_capture_viewpoints': t_cp - b_cp,
+            'base_exposed_len_pct': round(b_el, 1),
+            'target_exposed_len_pct': round(t_el, 1),
+            'delta_exposed_len_pct': round(t_el - b_el, 1),
+            'base_exposed_full_seam_pct': round(b_ef, 1),
+            'target_exposed_full_seam_pct': round(t_ef, 1),
+            'delta_exposed_full_seam_pct': round(t_ef - b_ef, 1),
+            'base_all_len_pct': round(b_al, 1),
+            'target_all_len_pct': round(t_al, 1),
+            'delta_all_len_pct': round(t_al - b_al, 1),
+        }
+
     return PlanComparisonResponse(
         base_plan_id=bm.plan_id,
         target_plan_id=tm.plan_id,
@@ -710,4 +764,5 @@ def compare_mission_plans(base: MissionPlan, target: MissionPlan) -> PlanCompari
             'all_len_pct': tc.all_annotated.len_pct,
             'transit_m': tt['total_transit_distance_m'],
         },
+        per_workpiece_deltas=per_wp_deltas,
     )

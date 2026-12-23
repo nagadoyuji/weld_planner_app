@@ -24,7 +24,7 @@ import numpy as np
 from .collision import ComponentCollisionAuditor
 from .kinematics_zu7 import Zu7Kinematics
 from .q2b_posture import WholeBodyCoM
-from .scan_planner import _pack_arm_pose, build_process_frame, resample_polyline_equal_arc
+from .scan_planner import _pack_arm_pose, build_azimuth_process_frame, build_process_frame, resample_polyline_equal_arc
 from .torch_sensor import BentTorchSensorModel
 from .transforms import T_to_pose6d_dict, map_pt_to_wp
 
@@ -130,6 +130,8 @@ def plan_segment_weld_trajectory(
     torch_g: BentTorchSensorModel,
     com_eval: WholeBodyCoM,
     aud: ComponentCollisionAuditor,
+    orient_mode: str = 'tangent',
+    az_map_rad: float = 0.0,
 ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
     """为单个焊段生成完整、100% 精确 FCL 复核通过的阶段三机械臂焊接轨迹与进退安全位。
 
@@ -161,9 +163,14 @@ def plan_segment_weld_trajectory(
     frames_tcp: List[np.ndarray] = []
     g_vecs: List[np.ndarray] = []
     for k in range(n_wp):
-        F_k, g_k = build_process_frame(
-            P_rs[k], T_rs[k], A_rs[k], r_rad, wa_rad, tr_rad, z_back_offset_m=float(stickout_m),
-        )
+        if orient_mode == 'azimuth':
+            F_k, g_k = build_azimuth_process_frame(
+                P_rs[k], A_rs[k], float(az_map_rad), wa_rad, tr_rad, z_back_offset_m=float(stickout_m),
+            )
+        else:
+            F_k, g_k = build_process_frame(
+                P_rs[k], T_rs[k], A_rs[k], r_rad, wa_rad, tr_rad, z_back_offset_m=float(stickout_m),
+            )
         frames_tcp.append(F_k)
         g_vecs.append(g_k)
 

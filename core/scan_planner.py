@@ -64,6 +64,46 @@ def build_process_frame(
     return F_w, g_w
 
 
+def build_azimuth_process_frame(
+    p_w: Sequence[float],
+    app_w: Sequence[float],
+    az_map_rad: float,
+    tilt_x_rad: float = 0.0,
+    tilt_y_rad: float = 0.0,
+    z_back_offset_m: float = 0.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """恒定工件方位角焊枪坐标系（专用于 U 形/弧形/拐角焊缝，彻底消除沿切向滚转 180° 导致的碰壁）。
+
+    在圆丝气保焊中，绕焊丝轴（+Z）的弯颈鹅颈朝向为自由冗余角；本函数将鹅颈水平投影稳定锁在
+    工件局部固定方位 az_map_rad = wp_yaw + az_local，仅在允许工艺角锥内微调 tilt_x/tilt_y，
+    同时严格保持旋转不变性与焊丝尖精确贴缝。
+    """
+    g0 = unit(-np.asarray(app_w, dtype=np.float64))
+    ref = np.array([math.cos(az_map_rad), math.sin(az_map_rad), 0.0], dtype=np.float64)
+    x0 = ref - float(np.dot(ref, g0)) * g0
+    if float(np.linalg.norm(x0)) < 1e-6:
+        ref2 = np.array([-math.sin(az_map_rad), math.cos(az_map_rad), 0.0], dtype=np.float64)
+        x0 = ref2 - float(np.dot(ref2, g0)) * g0
+    x0 = unit(x0)
+    y0 = unit(np.cross(g0, x0))
+
+    g_w = g0
+    if abs(float(tilt_x_rad)) > 1e-7:
+        g_w = unit(rodrigues(g_w, x0, float(tilt_x_rad)))
+    if abs(float(tilt_y_rad)) > 1e-7:
+        g_w = unit(rodrigues(g_w, y0, float(tilt_y_rad)))
+
+    x_w = x0 - float(np.dot(x0, g_w)) * g_w
+    if float(np.linalg.norm(x_w)) < 1e-6:
+        x_w = np.cross(y0, g_w)
+    x_w = unit(x_w)
+    y_w = unit(np.cross(g_w, x_w))
+    F_w = np.eye(4, dtype=np.float64)
+    F_w[:3, 0], F_w[:3, 1], F_w[:3, 2] = x_w, y_w, g_w
+    F_w[:3, 3] = np.asarray(p_w, dtype=np.float64) - g_w * float(z_back_offset_m)
+    return F_w, g_w
+
+
 def resample_polyline_equal_arc(
     pts: np.ndarray,
     tangents: np.ndarray,

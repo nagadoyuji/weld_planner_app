@@ -18,6 +18,7 @@ from shared.config_models import (
     EnvironmentObstacleCreateBox,
     EnvironmentObstacleTransformUpdate,
     HardwareTransformUpdate,
+    WorkpieceOrderUpdate,
     WorkpieceTransformUpdate,
 )
 
@@ -60,6 +61,16 @@ async def upload_seams_raw(
     raw_bytes = await request.body()
     try:
         return request.app.state.job_manager.upload_workpiece_seams(workpiece_id, raw_bytes)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.put('/workpieces/order', summary='调整多工件作业先后顺序')
+def reorder_workpieces(body: WorkpieceOrderUpdate, request: Request) -> Dict[str, Any]:
+    try:
+        return request.app.state.job_manager.reorder_workpieces(body.workpiece_order)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:

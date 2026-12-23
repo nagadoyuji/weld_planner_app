@@ -139,10 +139,14 @@ class MainWindow(QMainWindow):
 
         self.btn_view_iso = QPushButton('全景视角')
         self.btn_view_top = QPushButton('俯视路线')
+        self.btn_toggle_seam_lbl = QPushButton('焊缝编号: 开')
+        self.btn_toggle_seam_lbl.setCheckable(True)
+        self.btn_toggle_seam_lbl.setChecked(True)
         self.btn_open_assets = QPushButton('导入 / 调位 CAD')
         self.btn_open_assets.setObjectName('accentBtn')
         tb.addWidget(self.btn_view_iso)
         tb.addWidget(self.btn_view_top)
+        tb.addWidget(self.btn_toggle_seam_lbl)
         tb.addWidget(self.btn_open_assets)
         tb.addSeparator()
 
@@ -189,8 +193,10 @@ class MainWindow(QMainWindow):
         # 连接面板与 3D 视窗联动信号
         self.btn_view_iso.clicked.connect(self.scene_view.reset_overview)
         self.btn_view_top.clicked.connect(self.scene_view.set_top_view)
-        self.scene_view.seam_picked.connect(self._on_seam_selected)
-        self.left_panel.seam_selected.connect(self._on_seam_selected)
+        self.btn_toggle_seam_lbl.toggled.connect(self._on_toggle_seam_labels)
+        self.scene_view.seam_picked.connect(self._on_seam_picked_3d)
+        self.left_panel.seam_selected.connect(self._on_seam_selected_from_list)
+        self.left_panel.focus_seam_requested.connect(self._on_focus_seam_requested)
         self.left_panel.preview_seam_requested.connect(self.preview_single_seam_scan)
         self.left_panel.full_mission_requested.connect(self.switch_to_full_mission)
         self.left_panel.station_selected.connect(self._on_station_selected)
@@ -198,7 +204,7 @@ class MainWindow(QMainWindow):
         self.right_panel.replan_submitted.connect(self._on_replan_submitted)
         self.btn_open_assets.clicked.connect(lambda: self.right_panel.tabs.setCurrentIndex(3))
 
-        # 绑定动态工作区 CAD 上传、替换与实时 6-DoF 调位信号
+        # 绑定动态工作区 CAD 上传、替换、多工件排序、实时碰撞预警与 6-DoF 调位信号
         wp_pan = self.right_panel.workspace_panel
         wp_pan.upload_cad_requested.connect(self._on_upload_cad)
         wp_pan.upload_seams_requested.connect(self._on_upload_seams)
@@ -207,7 +213,9 @@ class MainWindow(QMainWindow):
         wp_pan.delete_env_requested.connect(self._on_delete_env)
         wp_pan.workpiece_preview_changed.connect(self.scene_view.update_workpiece_preview_pose)
         wp_pan.env_preview_changed.connect(self.scene_view.update_env_preview_pose)
+        wp_pan.layout_warnings_changed.connect(self._on_layout_warnings_changed)
         wp_pan.workpiece_transform_commit.connect(self._on_commit_wp_transform)
+        wp_pan.workpiece_order_commit.connect(self._on_reorder_workpieces)
         wp_pan.env_transform_commit.connect(self._on_commit_env_transform)
         wp_pan.hardware_transform_commit.connect(self._on_commit_hw_transform)
         wp_pan.quick_replan_requested.connect(self._on_workspace_quick_replan)
@@ -397,12 +405,31 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, '删除障碍失败', str(exc))
 
+    def _on_toggle_seam_labels(self, checked: bool) -> None:
+        self.btn_toggle_seam_lbl.setText('焊缝编号: 开' if checked else '焊缝编号: 关')
+        self.scene_view.set_seam_labels_visible(checked)
+
+    def _on_layout_warnings_changed(self, warnings: List[Dict[str, Any]], colliding_ids: List[str]) -> None:
+        self.scene_view.set_colliding_workpieces(colliding_ids)
+
+    def _on_reorder_workpieces(self, new_order: List[str]) -> None:
+        if self.api is None:
+            return
+        try:
+            ws = self.api.reorder_workpieces(new_order)
+            self._refresh_after_workspace_change(ws, f"已调整多工件作业顺序: {' → '.join(ws.get('active_workpieces', []))}")
+        except Exception as exc:
+            QMessageBox.warning(self, '调整工件顺序失败', str(exc))
+
     def _on_commit_wp_transform(self, wid: str, upd: WorkpieceTransformUpdate) -> None:
         if self.api is None:
             return
         try:
             ws = self.api.update_workpiece_transform(wid, upd)
             self._refresh_after_workspace_change(ws, f'已保存工件 {wid} 6-DoF 位姿')
+            err_msgs = [w['message'] for w in ws.get('layout_warnings', []) if w.get('severity') == 'error']
+            if err_msgs:
+                QMessageBox.warning(self, '多工件/障碍碰撞警告', '\n'.join(err_msgs))
         except Exception as exc:
             QMessageBox.warning(self, '保存工件位姿失败', str(exc))
 
@@ -428,12 +455,31 @@ class MainWindow(QMainWindow):
         if self.api is None:
             return
         ws = self.api.get_workspace_state()
+        err_msgs = [w['message'] for w in ws.get('layout_warnings', []) if w.get('severity') == 'error']
+        if err_msgs:
+            ans = QMessageBox.warning(
+                self,
+                '多工件/障碍碰撞警告',
+                '当前场景布局存在 3D 重叠碰撞：\n' + '\n'.join(err_msgs) + '\n\n仍要继续提交重算吗？',
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
         active = ws.get('active_workpieces') or [w['workpiece_id'] for w in ws.get('workpieces', []) if w.get('enabled', True)]
+        mgn = self.right_panel.get_margin_params()
         req = ReplanRequest(
             active_workpieces=active,
+            fov_hard_constraint=self.right_panel.chk_fov_hard.isChecked(),
+            enabled_stances=list(self.right_panel.cb_stances.currentData()),
             capture_num_viewpoints=int(self.right_panel.sp_capture_n.value()),
             weld_step_m=round(float(self.right_panel.sp_weld_step_mm.value()) / 1000.0, 4),
-            quality=PlannerQuality.FAST_PREVIEW,
+            min_fcl_clearance_mm=mgn['min_fcl_clearance_mm'],
+            min_tip_angle_deg=mgn['min_tip_angle_deg'],
+            min_com_margin_m=mgn['min_com_margin_m'],
+            min_limit_margin_deg=mgn['min_limit_margin_deg'],
+            dog_safe_radius_m=mgn['dog_safe_radius_m'],
+            quality=self.right_panel.cb_quality.currentData(),
             base_plan_id=self.current_plan.metadata.plan_id if self.current_plan else None,
             note=f'按自定义 CAD 与调整后布局重算 (n={int(self.right_panel.sp_capture_n.value())})',
         )
@@ -526,7 +572,7 @@ class MainWindow(QMainWindow):
         self.right_panel.update_live_frame(fr, kin_res)
         self.lbl_frame_info.setText(f'{idx + 1} / {len(self.frames)}')
 
-    def _on_seam_selected(self, seam_id: str) -> None:
+    def _on_seam_selected(self, seam_id: str, auto_focus: bool = False) -> None:
         if self.current_plan is None:
             return
         self.scene_view.highlight_seam(seam_id)
@@ -534,6 +580,22 @@ class MainWindow(QMainWindow):
         aud = next((a for a in self.current_plan.reachability_audit if a.seam_id == seam_id), None)
         if aud is not None:
             self.right_panel.show_seam_diagnostic(aud)
+        if auto_focus:
+            st_xy = None
+            if aud and aud.assigned_station_ids:
+                st = next((s for s in self.current_plan.weld_stations if s.station_id == aud.assigned_station_ids[0]), None)
+                if st is not None:
+                    st_xy = (float(st.dog_pose_map_xyyaw[0]), float(st.dog_pose_map_xyyaw[1]))
+            self.scene_view.focus_seam(seam_id, station_xy=st_xy)
+
+    def _on_seam_picked_3d(self, seam_id: str) -> None:
+        self._on_seam_selected(seam_id, auto_focus=False)
+
+    def _on_seam_selected_from_list(self, seam_id: str) -> None:
+        self._on_seam_selected(seam_id, auto_focus=self.left_panel.chk_auto_focus_3d.isChecked())
+
+    def _on_focus_seam_requested(self, seam_id: str) -> None:
+        self._on_seam_selected(seam_id, auto_focus=True)
 
     def _on_station_selected(self, station_id: str) -> None:
         if not self.frames:

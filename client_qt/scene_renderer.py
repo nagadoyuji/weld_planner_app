@@ -102,6 +102,71 @@ def _polyline_mesh(pts: Sequence[Sequence[float]]) -> pv.PolyData:
     return mesh
 
 
+def _clean_polyline_pts(pts: Sequence[Sequence[float]], min_step: float = 1e-5) -> np.ndarray:
+    """过滤折线中连续重合点，防止 VTK vtkTubeFilter 遇到零长线段产生法向退化。"""
+    arr = np.asarray(pts, dtype=np.float64)
+    if len(arr) < 2:
+        return arr
+    kept = [arr[0]]
+    for p in arr[1:]:
+        if float(np.linalg.norm(p - kept[-1])) >= min_step:
+            kept.append(p)
+    if len(kept) < 2:
+        return arr[:2]
+    return np.asarray(kept, dtype=np.float64)
+
+
+def _build_seam_tubes_mesh(polylines: Sequence[np.ndarray], radius: float = 0.0048, n_sides: int = 10) -> Optional[pv.PolyData]:
+    """将若干条 3D 焊缝折线构建为真实世界尺度 3D 实心圆柱管体网格（放大到 2 cm 特写依然粗壮清晰不消失）。"""
+    tubes: List[pv.PolyData] = []
+    for raw_pts in polylines:
+        pts = _clean_polyline_pts(raw_pts)
+        if len(pts) < 2:
+            continue
+        line = _polyline_mesh(pts)
+        try:
+            t = line.tube(radius=float(radius), n_sides=int(n_sides), capping=True)
+            if t is not None and t.n_points > 0:
+                tubes.append(t)
+        except Exception:
+            for k in range(len(pts) - 1):
+                tubes.append(_cylinder_between(pts[k], pts[k + 1], radius=float(radius), resolution=int(n_sides)))
+    if not tubes:
+        return None
+    return tubes[0] if len(tubes) == 1 else pv.merge(tubes)
+
+
+def _apply_overlay_polygon_offset(actor: Any, factor: float = -6.0, units: float = -6.0) -> None:
+    """对贴附在工件表面的 3D 焊缝管体开启 VTK 深度偏移，彻底消除近景放大时的 Z-fighting 闪烁与遮挡消失。"""
+    if actor is None:
+        return
+    try:
+        mapper = actor.GetMapper()
+        if mapper is not None:
+            mapper.SetResolveCoincidentTopologyToPolygonOffset()
+            mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(float(factor), float(units))
+    except Exception:
+        pass
+
+
+def _short_seam_tag(seam_id: str, weld_order: int = 0) -> str:
+    """构造紧凑可读的 3D 焊缝编号标签（例如 #1 S01），与左侧表格工艺序一一对应。"""
+    parts = seam_id.split('_')
+    suffix = parts[-1]
+    if len(parts) >= 2 and parts[-2].lower() == 'seam':
+        short = f'S{suffix}'
+    else:
+        short = suffix[:6]
+    return f'#{weld_order} {short}' if weld_order > 0 else short
+
+
+def _hex_to_rgb01(color_hex: str) -> Tuple[float, float, float]:
+    s = str(color_hex or '#64748b').lstrip('#')
+    if len(s) != 6:
+        return (0.39, 0.45, 0.55)
+    return (int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0)
+
+
 class WeldSceneWidget(QWidget):
     """嵌入 PySide6 主窗口中央的 PyVista / VTK 3D 交互渲染视窗。"""
 
@@ -136,6 +201,8 @@ class WeldSceneWidget(QWidget):
         self.env_group_actors: Dict[str, List[Any]] = {}
         self._env_kind_by_id: Dict[str, str] = {}
         self._env_size_by_id: Dict[str, List[float]] = {}
+        self._env_orig_color: Dict[str, str] = {}
+        self._colliding_ids: set = set()
 
         # 动态图元缓存（就地更新 points 与颜色，不反复创建销毁）
         self.laser_fan_mesh: Optional[pv.PolyData] = None
@@ -147,6 +214,9 @@ class WeldSceneWidget(QWidget):
         self.scanned_line_actor: Any = None
         self.welded_line_actor: Any = None
         self.selected_seam_actor: Any = None
+        self.selected_seam_extra_actors: List[Any] = []
+        self.seam_labels_actor: Any = None
+        self._seam_labels_visible: bool = True
 
         # 重心稳定性 3D 图元
         self.com_sphere_actor: Any = None
@@ -158,11 +228,12 @@ class WeldSceneWidget(QWidget):
         self.com_margin_mesh: Optional[pv.PolyData] = None
         self.com_margin_actor: Any = None
 
-        # 静态场景与焊缝拾取索引（同时保存 workpiece_frame 局部点列以便随工件 6-DoF 同步移动）
+        # 静态场景与焊缝拾取索引（同时保存 workpiece_frame 局部点列与工艺序号以便 3D 标签与调位联动）
         self._seam_centers: Dict[str, np.ndarray] = {}
         self._seam_pts_map: Dict[str, np.ndarray] = {}
         self._seam_pts_wp: Dict[str, np.ndarray] = {}
         self._seam_wid: Dict[str, str] = {}
+        self._seam_order_map: Dict[str, int] = {}
         self._selected_seam_id: Optional[str] = None
         self._robot_loaded = False
 
@@ -260,6 +331,10 @@ class WeldSceneWidget(QWidget):
         self._seam_pts_map.clear()
         self._seam_pts_wp.clear()
         self._seam_wid.clear()
+        self._seam_order_map.clear()
+        self.seam_labels_actor = None
+        self.selected_seam_extra_actors.clear()
+        self._env_orig_color.clear()
 
         self.plotter.clear()
         self.plotter.set_background('#0d1424', top='#18253e')
@@ -330,14 +405,14 @@ class WeldSceneWidget(QWidget):
         self._env_size_by_id.clear()
         self._add_env_obstacle_actors(assets_root, plan.environment_obstacles_map)
 
-        # 3. 焊缝按所属工件在 workpiece_frame 局部系分色渲染，并绑定工件的 M_wp 实现 6-DoF 实时同步联动
-        bucket_colors = {
-            0: ('#22c55e', 5.0),   # 亮绿：双重可达
-            1: ('#64748b', 3.0),   # 暗灰：摆放/结构遮挡
-            2: ('#e879f9', 5.0),   # 洋红：精配准相机视野遮挡
-            3: ('#ef4444', 4.5),   # 亮红：其他不可达（IK/FCL/CoM/最小段）
+        # 3. 焊缝按真实世界 3D 圆柱管体 + VTK 深度偏移渲染（放大特写永不 Z-fighting 消失，且随工件 6-DoF 刚性同步）
+        bucket_styles = {
+            0: ('#00ff66', 0.0048, 0.82),   # 荧光绿：可达覆盖（直径 9.6 mm）
+            1: ('#94a3b8', 0.0034, 0.62),   # 亮银灰：摆放/结构遮挡（直径 6.8 mm）
+            2: ('#f472b6', 0.0048, 0.84),   # 亮品红：精配准相机视野遮挡
+            3: ('#ff3b30', 0.0052, 0.86),   # 鲜亮红：机构/碰撞/重心/最小段不可达（直径 10.4 mm）
         }
-        buckets_by_wp: Dict[str, Dict[int, List[pv.PolyData]]] = {}
+        buckets_by_wp: Dict[str, Dict[int, List[np.ndarray]]] = {}
         for aud in plan.reachability_audit:
             wid = aud.workpiece_id
             pts_wp = np.asarray(aud.pts_wp_m, dtype=np.float64)
@@ -345,25 +420,42 @@ class WeldSceneWidget(QWidget):
             if len(pts_wp) < 2:
                 continue
             self._seam_wid[aud.seam_id] = wid
+            self._seam_order_map[aud.seam_id] = int(aud.weld_order)
             self._seam_pts_wp[aud.seam_id] = pts_wp
             self._seam_pts_map[aud.seam_id] = pts_map if len(pts_map) == len(pts_wp) else pts_wp
             self._seam_centers[aud.seam_id] = np.mean(self._seam_pts_map[aud.seam_id], axis=0)
             wp_b = buckets_by_wp.setdefault(wid, {0: [], 1: [], 2: [], 3: []})
             codes = aud.point_state_codes if len(aud.point_state_codes) == len(pts_wp) else [0] * len(pts_wp)
-            for k in range(len(pts_wp) - 1):
-                c0, c1 = int(codes[k]), int(codes[k + 1])
-                code = 0 if (c0 == 0 and c1 == 0) else max(c0, c1)
-                wp_b.setdefault(code, []).append(_polyline_mesh(pts_wp[k:k + 2]))
+            # 合并相邻同状态边为连续折线，使 3D 管体在拐角处圆润贯通
+            edge_codes = [0 if (int(codes[k]) == 0 and int(codes[k + 1]) == 0) else max(int(codes[k]), int(codes[k + 1])) for k in range(len(pts_wp) - 1)]
+            run_s = 0
+            while run_s < len(edge_codes):
+                rc = edge_codes[run_s]
+                run_e = run_s + 1
+                while run_e < len(edge_codes) and edge_codes[run_e] == rc:
+                    run_e += 1
+                wp_b.setdefault(rc, []).append(pts_wp[run_s:run_e + 1])
+                run_s = run_e
 
         for wid, wp_b in buckets_by_wp.items():
             M_wp = self._wp_cur_matrix.get(wid, np.eye(4, dtype=np.float64))
             grp = self.workpiece_group_actors.setdefault(wid, [])
-            for code, segs in wp_b.items():
-                if segs:
-                    col, lw = bucket_colors[code]
-                    s_act = self.plotter.add_mesh(pv.merge(segs), color=col, line_width=lw, render_lines_as_tubes=True)
-                    s_act.user_matrix = M_wp
-                    grp.append(s_act)
+            for code, polylines in wp_b.items():
+                if not polylines:
+                    continue
+                col, rad, amb = bucket_styles[code]
+                t_mesh = _build_seam_tubes_mesh(polylines, radius=rad, n_sides=10)
+                if t_mesh is None:
+                    continue
+                s_act = self.plotter.add_mesh(
+                    t_mesh, color=col, ambient=amb, diffuse=0.45, specular=0.25, smooth_shading=True,
+                )
+                _apply_overlay_polygon_offset(s_act)
+                s_act.user_matrix = M_wp
+                grp.append(s_act)
+
+        # 绘制 3D 焊缝浮动编号标签（#工艺序 Sxx，与左侧列表一一对应，可通过工具栏一键开关）
+        self._rebuild_seam_labels(render=False)
 
         # 4. 焊接站位标记、朝向箭头与 2D 避障移动路线
         lbl_pts = []
@@ -502,10 +594,12 @@ class WeldSceneWidget(QWidget):
             self.plotter.remove_actor(self.welded_line_actor, render=False)
             self.welded_line_actor = None
         if len(frame.welded_pts_map) >= 2:
-            m_wd = _polyline_mesh(frame.welded_pts_map)
-            self.welded_line_actor = self.plotter.add_mesh(
-                m_wd, color='#fb923c', line_width=8.8, render_lines_as_tubes=True, render=False,
-            )
+            m_wd = _build_seam_tubes_mesh([np.asarray(frame.welded_pts_map, dtype=np.float64)], radius=0.0068, n_sides=10)
+            if m_wd is not None:
+                self.welded_line_actor = self.plotter.add_mesh(
+                    m_wd, color='#fb923c', ambient=0.90, diffuse=0.40, smooth_shading=True, render=False,
+                )
+                _apply_overlay_polygon_offset(self.welded_line_actor, -8.0, -8.0)
 
         # 3c. 兼容模式：IL-PF170 动态激光扇面
         if self.laser_fan_actor is not None and self.laser_fan_mesh is not None:
@@ -523,15 +617,17 @@ class WeldSceneWidget(QWidget):
             else:
                 self.laser_fan_actor.SetVisibility(False)
 
-        # 4. 动态高亮当前已扫描焊缝曲线（亮青色）
+        # 4. 动态高亮当前已扫描焊缝曲线（亮青色 3D 管体）
         if self.scanned_line_actor is not None:
             self.plotter.remove_actor(self.scanned_line_actor, render=False)
             self.scanned_line_actor = None
         if len(frame.scanned_pts_map) >= 2:
-            m_sc = _polyline_mesh(frame.scanned_pts_map)
-            self.scanned_line_actor = self.plotter.add_mesh(
-                m_sc, color='#00f5ff', line_width=8.5, render_lines_as_tubes=True, render=False,
-            )
+            m_sc = _build_seam_tubes_mesh([np.asarray(frame.scanned_pts_map, dtype=np.float64)], radius=0.0066, n_sides=10)
+            if m_sc is not None:
+                self.scanned_line_actor = self.plotter.add_mesh(
+                    m_sc, color='#00f5ff', ambient=0.90, diffuse=0.40, smooth_shading=True, render=False,
+                )
+                _apply_overlay_polygon_offset(self.scanned_line_actor, -8.0, -8.0)
 
         # 5. 三色 3D 质心稳定可视化
         com = kin_res['com']
@@ -563,27 +659,142 @@ class WeldSceneWidget(QWidget):
 
         self.plotter.render()
 
+    def _rebuild_seam_labels(self, render: bool = True) -> None:
+        """重建 3D 视窗中的焊缝浮动编号标签（#工艺序 Sxx），帮助快速对齐左侧列表与 3D 画面。"""
+        if self.seam_labels_actor is not None:
+            try:
+                self.plotter.remove_actor(self.seam_labels_actor, render=False)
+            except Exception:
+                pass
+            self.seam_labels_actor = None
+        if not self._seam_labels_visible or not self._seam_centers:
+            if render:
+                self.plotter.render()
+            return
+        pts = []
+        txts = []
+        for sid, ctr in self._seam_centers.items():
+            wid = self._seam_wid.get(sid)
+            wp_act = self.workpiece_actors.get(wid) if wid else None
+            if wp_act is not None and not wp_act.GetVisibility():
+                continue
+            pts.append([float(ctr[0]), float(ctr[1]), float(ctr[2]) + 0.030])
+            txts.append(_short_seam_tag(sid, self._seam_order_map.get(sid, 0)))
+        if pts:
+            self.seam_labels_actor = self.plotter.add_point_labels(
+                np.asarray(pts, dtype=np.float64),
+                txts,
+                font_size=9,
+                text_color='#f8fafc',
+                shape_color='#0f172a',
+                shape_opacity=0.72,
+                point_size=1,
+                always_visible=False,
+                render=False,
+            )
+        if render:
+            self.plotter.render()
+
+    def set_seam_labels_visible(self, visible: bool) -> None:
+        """一键开关 3D 视窗中的全部焊缝编号浮动标签。"""
+        self._seam_labels_visible = bool(visible)
+        self._rebuild_seam_labels(render=True)
+
+    def set_colliding_workpieces(self, colliding_ids: Sequence[str]) -> None:
+        """实时将发生 3D 重叠碰撞的工件或障碍高亮为警示红，无碰撞时恢复清晰工业灰。"""
+        cset = set(colliding_ids or [])
+        self._colliding_ids = cset
+        for wid, act in self.workpiece_actors.items():
+            try:
+                prop = act.GetProperty()
+                if wid in cset:
+                    prop.SetColor(0.97, 0.34, 0.34)
+                    prop.SetAmbient(0.45)
+                else:
+                    prop.SetColor(0.796, 0.835, 0.882)
+                    prop.SetAmbient(0.22)
+            except Exception:
+                pass
+        for oid, act in self.env_actors.items():
+            try:
+                prop = act.GetProperty()
+                if oid in cset:
+                    prop.SetColor(0.97, 0.34, 0.34)
+                else:
+                    prop.SetColor(*_hex_to_rgb01(self._env_orig_color.get(oid, '#64748b')))
+            except Exception:
+                pass
+        self.plotter.render()
+
+    def _clear_selected_seam_extras(self) -> None:
+        for act in self.selected_seam_extra_actors:
+            try:
+                self.plotter.remove_actor(act, render=False)
+            except Exception:
+                pass
+        self.selected_seam_extra_actors.clear()
+
     def highlight_seam(self, seam_id: Optional[str]) -> None:
-        """在 3D 视窗中用亮黄色粗管高亮指定焊缝（绑定所属工件矩阵以随工件实时同步移动）。"""
+        """用高可见度亮黄粗 3D 管体 + 起止端点球 + 醒目浮标高亮指定焊缝（放大特写永不消失）。"""
         self._selected_seam_id = seam_id
         if self.selected_seam_actor is not None:
             self.plotter.remove_actor(self.selected_seam_actor, render=False)
             self.selected_seam_actor = None
+        self._clear_selected_seam_extras()
+
+        pts_map_for_callout: Optional[np.ndarray] = None
         if seam_id and seam_id in self._seam_pts_wp:
             pts_wp = self._seam_pts_wp[seam_id]
             wid = self._seam_wid.get(seam_id)
+            M_wp = self._wp_cur_matrix.get(wid) if wid else None
             if len(pts_wp) >= 2:
-                self.selected_seam_actor = self.plotter.add_mesh(
-                    _polyline_mesh(pts_wp), color='#facc15', line_width=9.0, render_lines_as_tubes=True, render=False,
-                )
-                if wid and wid in self._wp_cur_matrix:
-                    self.selected_seam_actor.user_matrix = self._wp_cur_matrix[wid]
+                tube_m = _build_seam_tubes_mesh([pts_wp], radius=0.0080, n_sides=12)
+                if tube_m is not None:
+                    self.selected_seam_actor = self.plotter.add_mesh(
+                        tube_m, color='#ffe600', ambient=0.95, diffuse=0.30, smooth_shading=True, render=False,
+                    )
+                    _apply_overlay_polygon_offset(self.selected_seam_actor, -10.0, -10.0)
+                    if M_wp is not None:
+                        self.selected_seam_actor.user_matrix = M_wp
+                # 起止端点球（青=起点，亮黄=终点）绑定 M_wp 随工件刚性联动
+                s_sph = self.plotter.add_mesh(pv.Sphere(radius=0.0125, center=pts_wp[0]), color='#00f5ff', ambient=0.9, render=False)
+                e_sph = self.plotter.add_mesh(pv.Sphere(radius=0.0125, center=pts_wp[-1]), color='#ffe600', ambient=0.9, render=False)
+                _apply_overlay_polygon_offset(s_sph, -10.0, -10.0)
+                _apply_overlay_polygon_offset(e_sph, -10.0, -10.0)
+                if M_wp is not None:
+                    s_sph.user_matrix = M_wp
+                    e_sph.user_matrix = M_wp
+                self.selected_seam_extra_actors.extend([s_sph, e_sph])
+                pts_map_for_callout = self._seam_pts_map.get(seam_id)
         elif seam_id and seam_id in self._seam_pts_map:
             pts = self._seam_pts_map[seam_id]
             if len(pts) >= 2:
-                self.selected_seam_actor = self.plotter.add_mesh(
-                    _polyline_mesh(pts), color='#facc15', line_width=9.0, render_lines_as_tubes=True, render=False,
-                )
+                tube_m = _build_seam_tubes_mesh([pts], radius=0.0080, n_sides=12)
+                if tube_m is not None:
+                    self.selected_seam_actor = self.plotter.add_mesh(
+                        tube_m, color='#ffe600', ambient=0.95, diffuse=0.30, smooth_shading=True, render=False,
+                    )
+                    _apply_overlay_polygon_offset(self.selected_seam_actor, -10.0, -10.0)
+                pts_map_for_callout = pts
+
+        # 选中焊缝专属置顶浮标（always_visible=True，无论视角如何旋转都不会被工件遮挡）
+        if seam_id and pts_map_for_callout is not None and len(pts_map_for_callout) >= 1:
+            ctr = np.mean(pts_map_for_callout, axis=0)
+            ord_n = self._seam_order_map.get(seam_id, 0)
+            badge = f'▶ #{ord_n} {seam_id}' if ord_n > 0 else f'▶ {seam_id}'
+            lbl_act = self.plotter.add_point_labels(
+                np.array([[float(ctr[0]), float(ctr[1]), float(ctr[2]) + 0.055]], dtype=np.float64),
+                [badge],
+                font_size=11,
+                text_color='#0f172a',
+                shape_color='#ffe600',
+                shape_opacity=0.94,
+                point_size=1,
+                always_visible=True,
+                render=False,
+            )
+            self.selected_seam_extra_actors.append(lbl_act)
+
         self.plotter.render()
 
     def reset_overview(self) -> None:
@@ -633,6 +844,7 @@ class WeldSceneWidget(QWidget):
             col = str(obs.get('color_hex', '#64748b'))
             enabled = bool(obs.get('enabled', True))
             self._env_kind_by_id[oid] = kind
+            self._env_orig_color[oid] = col
             grp: List[Any] = []
             if kind == 'mesh' and obs.get('mesh_path'):
                 mp = os.path.normpath(os.path.join(assets_root, obs['mesh_path']))
@@ -741,6 +953,9 @@ class WeldSceneWidget(QWidget):
         self._seam_pts_map.clear()
         self._seam_pts_wp.clear()
         self._seam_wid.clear()
+        self._seam_order_map.clear()
+        self.seam_labels_actor = None
+        self.selected_seam_extra_actors.clear()
         self.workpiece_actors.clear()
         self.workpiece_group_actors.clear()
         self._wp_cur_matrix.clear()
@@ -748,6 +963,7 @@ class WeldSceneWidget(QWidget):
         self.env_group_actors.clear()
         self._env_kind_by_id.clear()
         self._env_size_by_id.clear()
+        self._env_orig_color.clear()
 
         self.plotter.clear()
         self.plotter.set_background('#0d1424', top='#18253e')
@@ -786,26 +1002,30 @@ class WeldSceneWidget(QWidget):
                     e_act.SetVisibility(enabled)
                     grp.append(e_act)
 
-            # 同步渲染该工件在 workpiece_frame 下的全部焊缝标注（随工件 6-DoF 调位同步移动）
-            seam_segs: List[pv.PolyData] = []
-            for s in w.get('seams_preview_wp', []):
+            # 同步渲染该工件在 workpiece_frame 下的全部 3D 焊缝管体（放大不消失，且随工件 6-DoF 调位同步移动）
+            seam_polys: List[np.ndarray] = []
+            for s_idx, s in enumerate(w.get('seams_preview_wp', []), start=1):
                 pts_wp = np.asarray(s.get('pts_wp_m', []), dtype=np.float64)
                 if len(pts_wp) < 2:
                     continue
                 sid = str(s.get('seam_id', ''))
                 if sid:
                     self._seam_wid[sid] = wid
+                    self._seam_order_map[sid] = s_idx
                     self._seam_pts_wp[sid] = pts_wp
                     pts_h = np.hstack([pts_wp, np.ones((len(pts_wp), 1), dtype=np.float64)])
                     pts_m = (M_wp @ pts_h.T).T[:, :3]
                     self._seam_pts_map[sid] = pts_m
                     self._seam_centers[sid] = np.mean(pts_m, axis=0)
-                seam_segs.append(_polyline_mesh(pts_wp))
-            if seam_segs:
-                s_act = self.plotter.add_mesh(pv.merge(seam_segs), color='#f97316', line_width=4.8, render_lines_as_tubes=True)
-                s_act.user_matrix = M_wp
-                s_act.SetVisibility(enabled)
-                grp.append(s_act)
+                seam_polys.append(pts_wp)
+            if seam_polys:
+                t_mesh = _build_seam_tubes_mesh(seam_polys, radius=0.0048, n_sides=10)
+                if t_mesh is not None:
+                    s_act = self.plotter.add_mesh(t_mesh, color='#fb923c', ambient=0.82, diffuse=0.45, smooth_shading=True)
+                    _apply_overlay_polygon_offset(s_act)
+                    s_act.user_matrix = M_wp
+                    s_act.SetVisibility(enabled)
+                    grp.append(s_act)
 
             # 仅显式开启工作台时才绘制
             sx, sy, sz = w.get('stand_size_xyz_m', [0.0, 0.0, 0.0])
@@ -817,6 +1037,15 @@ class WeldSceneWidget(QWidget):
             self.workpiece_group_actors[wid] = grp
 
         self._add_env_obstacle_actors(assets_root, ws_state.get('environment_obstacles', []))
+        self._rebuild_seam_labels(render=False)
+
+        # 若服务端当前布局存在 3D 碰撞预警，立即在预览画面标红预警
+        col_ids = set()
+        for warn in ws_state.get('layout_warnings', []) or []:
+            if warn.get('severity') == 'error':
+                col_ids.update(warn.get('ids', []))
+        if col_ids:
+            self.set_colliding_workpieces(list(col_ids))
 
         kin = Zu7Kinematics.from_config(cfg)
         torch_g = BentTorchSensorModel(cfg, kin)
@@ -854,7 +1083,7 @@ class WeldSceneWidget(QWidget):
         self.reset_overview()
 
     def update_workpiece_preview_pose(self, wid: str, xyz_m: Sequence[float], rpy_deg: Sequence[float], scale: float = 1.0) -> None:
-        """60 FPS 实时刷新工件本体、锐边轮廓线、全部焊缝标注与高亮焊缝的 6-DoF 摆放位姿。"""
+        """60 FPS 实时刷新工件本体、锐边轮廓线、全部 3D 焊缝管体、焊缝浮标与高亮焊缝的 6-DoF 位姿。"""
         grp = self.workpiece_group_actors.get(wid)
         if not grp:
             return
@@ -862,9 +1091,7 @@ class WeldSceneWidget(QWidget):
         self._wp_cur_matrix[wid] = M
         for act in grp:
             act.user_matrix = M
-        if self._selected_seam_id and self._seam_wid.get(self._selected_seam_id) == wid and self.selected_seam_actor is not None:
-            self.selected_seam_actor.user_matrix = M
-        # 同步刷新 3D 焊缝拾取索引，使移动后右键点击/聚焦焊缝依然准确命中
+        # 同步刷新 3D 焊缝拾取索引，使移动后右键点击/聚焦焊缝与编号浮标依然准确同步
         for sid, swid in self._seam_wid.items():
             if swid == wid and sid in self._seam_pts_wp:
                 pts_wp = self._seam_pts_wp[sid]
@@ -872,6 +1099,11 @@ class WeldSceneWidget(QWidget):
                 pts_m = (M @ pts_h.T).T[:, :3]
                 self._seam_pts_map[sid] = pts_m
                 self._seam_centers[sid] = np.mean(pts_m, axis=0)
+        if self._seam_labels_visible:
+            self._rebuild_seam_labels(render=False)
+        if self._selected_seam_id and self._seam_wid.get(self._selected_seam_id) == wid:
+            self.highlight_seam(self._selected_seam_id)
+            return
         self.plotter.render()
 
     def update_env_preview_pose(

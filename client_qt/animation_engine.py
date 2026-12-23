@@ -21,7 +21,7 @@ import numpy as np
 
 from core.collision import SelfCollisionChecker
 from core.kinematics_zu7 import Zu7Kinematics
-from core.nav2d import extract_env_boxes_2d, outward_dir, pt_in_boxes, staging_pose
+from core.nav2d import compute_oriented_obb_2d, extract_env_obbs_2d, outward_dir, pt_in_boxes, staging_pose
 from core.q2b_posture import (
     STANCE_MODES,
     WholeBodyCoM,
@@ -76,6 +76,17 @@ class MissionAnimationBuilder:
     def __init__(self, cfg: Dict[str, Any], plan: MissionPlan):
         self.cfg = cfg
         self.plan = plan
+        # 将本次方案实际采用的裕度门禁同步到播放态运动学与重心评价器，保证 HUD 状态色与规划门禁一致
+        pp = plan.metadata.planning_params or {}
+        if 'min_tip_angle_deg' in pp:
+            v_tip = float(pp['min_tip_angle_deg'])
+            cfg.setdefault('stability', {})['weld_scan_min_tip_angle_deg'] = v_tip
+            cfg['stability']['hud_warn_tip_angle_deg'] = max(v_tip + 2.0, float(cfg['stability'].get('hud_warn_tip_angle_deg', 21.0)))
+        if 'min_com_margin_m' in pp:
+            v_mgn = float(pp['min_com_margin_m'])
+            cfg.setdefault('stability', {})['weld_scan_min_margin_m'] = v_mgn
+            cfg['stability']['hud_warn_margin_m'] = max(v_mgn + 0.03, float(cfg['stability'].get('hud_warn_margin_m', 0.11)))
+
         self.kin = Zu7Kinematics.from_config(cfg)
         self.torch_g = BentTorchSensorModel(cfg, self.kin)
         self.self_checker = SelfCollisionChecker(cfg, self.kin, self.torch_g)
@@ -85,18 +96,16 @@ class MissionAnimationBuilder:
         self.base_off = np.asarray(cfg['arm_model']['kinematics'].get('base_offset_m', [0.0, 0.0, 0.0]), dtype=np.float64)
         self.home_q = np.radians(np.asarray(cfg['robot']['home_q_deg'], dtype=np.float64))
         self.T_mount = make_T(rpy_to_rot(*self.arm_rpy), self.arm_xyz) @ make_T(np.eye(3), self.base_off)
-        self.standoff_m = float(plan.metadata.planning_params.get('scan_standoff_m', 0.185))
-        self.dog_safe_r = float(cfg['collision']['dog_safe_radius_m'])
+        self.standoff_m = float(pp.get('scan_standoff_m', 0.185))
+        self.dog_safe_r = float(pp.get('dog_safe_radius_m', cfg['collision']['dog_safe_radius_m']))
 
-        # 提取当前方案内全部工件与车间障碍的 2D AABB（用于外撤/衔接位）
-        self.obs_boxes: List[Tuple[float, float, float, float]] = []
+        # 提取当前方案内全部工件与车间障碍的精确 2D 旋转 OBB（用于任意旋转角下的外撤与衔接位）
+        self.obs_boxes: List[Tuple[float, float, float, float, float]] = []
         for wid, wsum in plan.workpieces.items():
-            ox, oy = wsum.T_map_workpiece.xyz_m[0], wsum.T_map_workpiece.xyz_m[1]
-            self.obs_boxes.append((
-                ox + wsum.bbox_min_wp_m[0], ox + wsum.bbox_max_wp_m[0],
-                oy + wsum.bbox_min_wp_m[1], oy + wsum.bbox_max_wp_m[1],
-            ))
-        self.obs_boxes.extend(extract_env_boxes_2d(cfg))
+            T_mw = np.asarray(wsum.T_map_workpiece.matrix_4x4, dtype=np.float64)
+            obb, _ = compute_oriented_obb_2d(wsum.bbox_min_wp_m, wsum.bbox_max_wp_m, T_mw, scale=1.0)
+            self.obs_boxes.append(obb)
+        self.obs_boxes.extend(extract_env_obbs_2d(cfg))
 
     def _path_self_collision_free(self, qs: Sequence[np.ndarray], min_clr_mm: float = 4.0) -> bool:
         """检查离散关节路径的每一个点是否均满足无内部自碰撞（焊枪/相机 ↔ 机械臂连杆）。"""

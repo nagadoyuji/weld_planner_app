@@ -516,16 +516,12 @@ def plan_station_capture_viewpoints(
 
     p_sh = T_link0[:3, 3] + T_link0[:3, 2] * kin.D1
 
-    # 1. 构建本站局部配准 ROI（以本站负责焊缝的包围盒为中心扩展 roi_radius，排除地面底板背向面）
+    # 1. 构建本站旋转不变局部配准 ROI（按到本站负责焊缝的精确 3D 欧氏距离 <= roi_radius 筛选，排除背向底板面）
+    d_to_seam_all: Optional[np.ndarray] = None
     if len(seam_pts_map) > 0:
-        s_min = seam_pts_map.min(axis=0) - roi_radius
-        s_max = seam_pts_map.max(axis=0) + roi_radius
-        in_box = (
-            (all_pts[:, 0] >= s_min[0]) & (all_pts[:, 0] <= s_max[0])
-            & (all_pts[:, 1] >= s_min[1]) & (all_pts[:, 1] <= s_max[1])
-            & (all_pts[:, 2] >= s_min[2] - 0.15) & (all_pts[:, 2] <= s_max[2] + 0.35)
-            & (all_norms[:, 2] > -0.45)
-        )
+        s_tree = cKDTree(seam_pts_map)
+        d_to_seam_all, _ = s_tree.query(all_pts, k=1)
+        in_box = (d_to_seam_all <= roi_radius) & (all_norms[:, 2] > -0.45)
     else:
         d_sh = np.linalg.norm(all_pts - p_sh[None, :], axis=1)
         in_box = (d_sh <= 1.25) & (all_norms[:, 2] > -0.45)
@@ -540,9 +536,8 @@ def plan_station_capture_viewpoints(
     roi_sal = all_sal[roi_idxs].copy()
 
     # 靠近本站焊缝周边的表面特征给予额外配准显著度加权（确保点云配准直接锚定焊缝附近筋板/拐角）
-    if len(seam_pts_map) > 0 and len(roi_pts) > 0:
-        s_tree = cKDTree(seam_pts_map)
-        d_to_seam, _ = s_tree.query(roi_pts, k=1)
+    if d_to_seam_all is not None and len(roi_pts) > 0:
+        d_to_seam = d_to_seam_all[roi_idxs]
         near_boost = 0.28 * np.exp(-(d_to_seam / 0.18) ** 2)
         roi_sal = np.clip(roi_sal + near_boost, 0.05, 1.0)
 

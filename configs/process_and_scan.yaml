@@ -74,12 +74,16 @@ welding_process:
     priority: 100                         # 焊序优先级（数值越小越靠前执行）
     # 绕焊枪 Z 轴候选滚转角（度，覆盖全周 360° 避障与无线缆干涉姿态）
     roll_deg_candidates: [0.0, 45.0, -45.0, 90.0, -90.0, 180.0]
+    # 二级精细加密滚转角候选（仅在常规候选未达到 100% 外露覆盖时按需触发，提升复杂折角/肋板覆盖率）
+    roll_deg_fine_candidates: [30.0, -30.0, 60.0, -60.0, 120.0, -120.0, 150.0, -150.0]
     roll_angle_range_deg: null            # null 表示不限制；可锁如 [-20.0, 20.0] 强制前视
     # 工作倾角候选与允许窗口（度，绕焊缝切向偏转）
     work_angle_deg_candidates: [0.0, 12.0, -12.0]
+    work_angle_deg_fine_candidates: [20.0, -20.0]
     work_angle_range_deg: [-25.0, 25.0]
-    # 行走倾角（推/拉焊角，度，绕枪侧 Y 轴偏转；MVP 默认 0°，预留工艺窗口）
+    # 行走倾角（推/拉焊角，度，绕枪侧 Y 轴偏转；二级精细搜索按需在允许窗口内微调避障）
     travel_angle_deg: 0.0
+    travel_angle_deg_fine_candidates: [8.0, -8.0]
     travel_angle_range_deg: [-15.0, 15.0]
     # 干伸长名义值与允许范围（m）
     wire_stickout_m: 0.010
@@ -128,29 +132,35 @@ welding_process:
 # 3. 离线选站求解器档位配置（全精度 vs UI 快速对比）
 # ------------------------------------------------------------------------------
 planner:
-  # 全精度基线档（狗背居中装臂：同步支持窄侧贴边 0.28m 侧停、跪伏悬挑 0.20m 探入与正前停站）
+  # 全精度基线档（两阶段粗精结合：Stage A 旋转不变 OBB 极速全局选站 + Stage B 恒定方位角/二级精细姿态定向补全）
   full_precision:
-    candidate_spacing_m: 0.34             # 沿工件四边均匀采样间距（m）
+    candidate_spacing_m: 0.34             # Stage A 沿工件旋转后真实四边均匀采样间距（m）
+    seam_targeted_candidates: true        # 针对外露焊缝中点沿最近边自动补充对准站位
+    enable_stage_b_refine: true           # 启用 Stage B 恒定方位角鹅颈稳姿 + 局部精细补全（消除拐角/U缝漏覆）
+    enable_stage_b_extra_stations: true   # 残余未覆焊段在已有站位无法补全时，自动局部补增救援站位
     stance_dists_m:
-      kneel:       [0.20, 0.32, 0.50]
-      crouch_lean: [0.28, 0.44, 0.60]
-      crouch:      [0.28, 0.44, 0.60]
-      lean_fwd:    [0.28, 0.46, 0.62]
-      stand:       [0.28, 0.46, 0.62]
+      kneel:       [0.18, 0.28, 0.44]
+      crouch_lean: [0.27, 0.42, 0.56]
+      crouch:      [0.27, 0.42, 0.56]
+      lean_fwd:    [0.27, 0.44, 0.58]
+      stand:       [0.27, 0.44, 0.58]
     candidate_dedup_xy_m: 0.08
     candidate_dedup_yaw_rad: 0.20
-    workers: 6                            # spawn 多进程并行核数（自动裁剪至 CPU 核数）
-    astar_resolution_m: 0.10              # 2D 避障 A* 栅格分辨率（m）
-  # 快速对比档（用于 Qt 客户端现场调参重算快速评估覆盖率趋势，保留全 5 档站姿与 100% 精确门禁）
+    workers: 8                            # spawn 多进程并行核数（自动裁剪至 CPU 核数）
+    astar_resolution_m: 0.08              # 2D 避障 A* 栅格分辨率（m）
+  # 快速对比档（用于 Qt 客户端现场调参重算快速评估，启用零增站 Stage B1 稳姿补全，兼顾速度与高覆盖率）
   fast_preview:
-    candidate_spacing_m: 0.55
+    candidate_spacing_m: 0.48
+    seam_targeted_candidates: true
+    enable_stage_b_refine: true
+    enable_stage_b_extra_stations: false
     stance_dists_m:
-      kneel:       [0.22, 0.38]
-      crouch_lean: [0.28, 0.48]
-      crouch:      [0.28, 0.48]
-      lean_fwd:    [0.28, 0.50]
-      stand:       [0.28, 0.50]
-    candidate_dedup_xy_m: 0.11
+      kneel:       [0.18, 0.32]
+      crouch_lean: [0.27, 0.44]
+      crouch:      [0.27, 0.44]
+      lean_fwd:    [0.28, 0.48]
+      stand:       [0.28, 0.48]
+    candidate_dedup_xy_m: 0.10
     candidate_dedup_yaw_rad: 0.22
-    workers: 6
-    astar_resolution_m: 0.12
+    workers: 8
+    astar_resolution_m: 0.10

@@ -60,6 +60,7 @@ class LeftNavigatorPanel(QWidget):
     """左侧焊缝顺序编排列表 + 焊接站位与任务树面板。"""
 
     seam_selected = Signal(str)
+    focus_seam_requested = Signal(str)
     preview_seam_requested = Signal(str)
     full_mission_requested = Signal()
     station_selected = Signal(str)
@@ -141,7 +142,15 @@ class LeftNavigatorPanel(QWidget):
         ol.addLayout(apply_row)
         sl.addWidget(ord_box)
 
-        # 单缝三阶段独立预览主操作按钮
+        # 左表 ↔ 3D 视窗快速联动工具栏 + 单缝三阶段独立预览
+        focus_row = QHBoxLayout()
+        self.chk_auto_focus_3d = QCheckBox('选中自动聚焦 3D 视角')
+        self.chk_auto_focus_3d.setChecked(True)
+        self.btn_focus_seam = QPushButton('📍 定位该缝')
+        focus_row.addWidget(self.chk_auto_focus_3d, 2)
+        focus_row.addWidget(self.btn_focus_seam, 1)
+        sl.addLayout(focus_row)
+
         act_row = QHBoxLayout()
         self.btn_preview_scan = QPushButton('▶ 预览该缝（采集→焊接）')
         self.btn_preview_scan.setObjectName('accentBtn')
@@ -182,6 +191,7 @@ class LeftNavigatorPanel(QWidget):
         self.btn_apply_fast.clicked.connect(lambda: self._emit_apply_order(recompute=False))
         self.btn_apply_replan.clicked.connect(lambda: self._emit_apply_order(recompute=True))
 
+        self.btn_focus_seam.clicked.connect(self._on_focus_clicked)
         self.btn_preview_scan.clicked.connect(self._on_preview_clicked)
         self.btn_back_full.clicked.connect(self.full_mission_requested.emit)
         self.tree_stations.itemClicked.connect(self._on_tree_clicked)
@@ -365,6 +375,11 @@ class LeftNavigatorPanel(QWidget):
         if it:
             self.preview_seam_requested.emit(it.data(Qt.UserRole))
 
+    def _on_focus_clicked(self) -> None:
+        sid = self.selected_seam_id()
+        if sid:
+            self.focus_seam_requested.emit(sid)
+
     def _on_preview_clicked(self) -> None:
         sid = self.selected_seam_id()
         if sid:
@@ -494,6 +509,25 @@ class RightInspectorPanel(QWidget):
         cf2.addRow('安全硬门禁:', self.lbl_gates)
         vl.addWidget(cov_box)
 
+        wp_rep_box = QGroupBox('分工件覆盖与作业报告（按当前多工件顺序）')
+        wr_l = QVBoxLayout(wp_rep_box)
+        self.tbl_wp_report = QTableWidget(0, 6)
+        self.tbl_wp_report.setHorizontalHeaderLabels(['工件', '站/采/焊', '外露长度', '外露整缝', '全量长度', '主要受限'])
+        self.tbl_wp_report.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_wp_report.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_wp_report.verticalHeader().setVisible(False)
+        self.tbl_wp_report.setMinimumHeight(92)
+        self.tbl_wp_report.setMaximumHeight(165)
+        wrh = self.tbl_wp_report.horizontalHeader()
+        wrh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        wrh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        wrh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        wrh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        wrh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        wrh.setSectionResizeMode(5, QHeaderView.Stretch)
+        wr_l.addWidget(self.tbl_wp_report)
+        vl.addWidget(wp_rep_box)
+
         r_box = QGroupBox('7 类不可达原因统计')
         self.lbl_reasons = QLabel('—')
         self.lbl_reasons.setWordWrap(True)
@@ -581,6 +615,45 @@ class RightInspectorPanel(QWidget):
         of.addRow('求解精度档位:', self.cb_quality)
         pl.addWidget(opt_box)
 
+        mgn_box = QGroupBox('安全裕度门禁（可实时调节并重算）')
+        mf = QFormLayout(mgn_box)
+        self.sp_fcl_clr_mm = QDoubleSpinBox()
+        self.sp_fcl_clr_mm.setRange(1.0, 30.0)
+        self.sp_fcl_clr_mm.setSingleStep(0.5)
+        self.sp_fcl_clr_mm.setDecimals(1)
+        self.sp_fcl_clr_mm.setValue(4.0)
+        self.sp_fcl_clr_mm.setSuffix(' mm')
+        self.sp_tip_ang_deg = QDoubleSpinBox()
+        self.sp_tip_ang_deg.setRange(10.0, 35.0)
+        self.sp_tip_ang_deg.setSingleStep(0.5)
+        self.sp_tip_ang_deg.setDecimals(1)
+        self.sp_tip_ang_deg.setValue(19.0)
+        self.sp_tip_ang_deg.setSuffix(' °')
+        self.sp_com_mgn_mm = QDoubleSpinBox()
+        self.sp_com_mgn_mm.setRange(20.0, 200.0)
+        self.sp_com_mgn_mm.setSingleStep(5.0)
+        self.sp_com_mgn_mm.setDecimals(0)
+        self.sp_com_mgn_mm.setValue(80.0)
+        self.sp_com_mgn_mm.setSuffix(' mm')
+        self.sp_lim_mgn_deg = QDoubleSpinBox()
+        self.sp_lim_mgn_deg.setRange(1.0, 20.0)
+        self.sp_lim_mgn_deg.setSingleStep(0.5)
+        self.sp_lim_mgn_deg.setDecimals(1)
+        self.sp_lim_mgn_deg.setValue(5.0)
+        self.sp_lim_mgn_deg.setSuffix(' °')
+        self.sp_dog_safe_r = QDoubleSpinBox()
+        self.sp_dog_safe_r.setRange(0.35, 0.90)
+        self.sp_dog_safe_r.setSingleStep(0.02)
+        self.sp_dog_safe_r.setDecimals(2)
+        self.sp_dog_safe_r.setValue(0.58)
+        self.sp_dog_safe_r.setSuffix(' m')
+        mf.addRow('FCL 最小碰撞间隙:', self.sp_fcl_clr_mm)
+        mf.addRow('最小抗倾覆稳定角:', self.sp_tip_ang_deg)
+        mf.addRow('质心多边形最小裕度:', self.sp_com_mgn_mm)
+        mf.addRow('关节软限位安全裕度:', self.sp_lim_mgn_deg)
+        mf.addRow('机器狗 2D 避障半径:', self.sp_dog_safe_r)
+        pl.addWidget(mgn_box)
+
         self.btn_replan = QPushButton('提交后端异步重算并对比')
         self.btn_replan.setObjectName('primaryBtn')
         self.btn_replan.setMinimumHeight(36)
@@ -594,10 +667,21 @@ class RightInspectorPanel(QWidget):
         self.tabs.addTab(self.workspace_panel, '资产与场景')
 
         self.btn_replan.clicked.connect(self._on_replan_clicked)
+        self.sp_dog_safe_r.valueChanged.connect(lambda v: self.workspace_panel.set_dog_min_gap_m(float(v)))
+
+    def get_margin_params(self) -> Dict[str, float]:
+        """读取当前用户在 UI 设定的 5 项安全裕度参数。"""
+        return {
+            'min_fcl_clearance_mm': round(float(self.sp_fcl_clr_mm.value()), 2),
+            'min_tip_angle_deg': round(float(self.sp_tip_ang_deg.value()), 2),
+            'min_com_margin_m': round(float(self.sp_com_mgn_mm.value()) / 1000.0, 4),
+            'min_limit_margin_deg': round(float(self.sp_lim_mgn_deg.value()), 2),
+            'dog_safe_radius_m': round(float(self.sp_dog_safe_r.value()), 3),
+        }
 
     def load_default_config(self, cfg: Dict[str, Any]) -> None:
         self.default_cfg = cfg
-        # 重建工件勾选框（支持单选或多选）
+        # 重建工件勾选框（按当前多工件顺序排列，支持单选或多选）
         while self.wp_chk_layout.count():
             item = self.wp_chk_layout.takeAt(0)
             if item.widget():
@@ -606,9 +690,12 @@ class RightInspectorPanel(QWidget):
         self.cb_adj_wp.clear()
 
         wps = cfg.get('scene', {}).get('workpieces', {})
-        default_order = set(cfg.get('scene', {}).get('workpiece_order', list(wps.keys())))
-        for wid, winfo in wps.items():
-            chk = QCheckBox(f"{wid} — {winfo.get('label', wid)}")
+        order_list = list(cfg.get('scene', {}).get('workpiece_order', list(wps.keys())))
+        default_order = set(order_list)
+        ordered_wids = [w for w in order_list if w in wps] + [w for w in wps.keys() if w not in order_list]
+        for idx_w, wid in enumerate(ordered_wids, start=1):
+            winfo = wps[wid]
+            chk = QCheckBox(f"#{idx_w} {wid} — {winfo.get('label', wid)}")
             chk.setChecked(wid in default_order)
             self.wp_chk_layout.addWidget(chk)
             self.wp_checkboxes[wid] = chk
@@ -619,6 +706,18 @@ class RightInspectorPanel(QWidget):
             self.sp_capture_n.setValue(max(1, min(12, int(rc['num_viewpoints']))))
         w_step = cfg.get('welding_process', {}).get('defaults', {}).get('weld_step_m', 0.010)
         self.sp_weld_step_mm.setValue(round(float(w_step) * 1000.0, 1))
+
+        # 同步 5 项安全裕度默认值
+        col_c = cfg.get('collision', {})
+        stb_c = cfg.get('stability', {})
+        arm_c = cfg.get('arm_model', {})
+        self.sp_fcl_clr_mm.setValue(float(col_c.get('min_fcl_clearance_mm', 4.0)))
+        self.sp_tip_ang_deg.setValue(float(stb_c.get('weld_scan_min_tip_angle_deg', 19.0)))
+        self.sp_com_mgn_mm.setValue(round(float(stb_c.get('weld_scan_min_margin_m', 0.08)) * 1000.0, 1))
+        self.sp_lim_mgn_deg.setValue(float(arm_c.get('min_limit_margin_deg', 5.0)))
+        dog_r = float(col_c.get('dog_safe_radius_m', 0.58))
+        self.sp_dog_safe_r.setValue(dog_r)
+        self.workspace_panel.set_dog_min_gap_m(dog_r)
 
     def load_plan(self, plan: MissionPlan) -> None:
         self.plan = plan
@@ -656,6 +755,46 @@ class RightInspectorPanel(QWidget):
         req_n_val = m.planning_params.get('capture_num_viewpoints')
         if req_n_val is not None:
             self.sp_capture_n.setValue(max(1, min(12, int(req_n_val))))
+        if 'min_fcl_clearance_mm' in m.planning_params:
+            self.sp_fcl_clr_mm.setValue(float(m.planning_params['min_fcl_clearance_mm']))
+        if 'min_tip_angle_deg' in m.planning_params:
+            t_gate = float(m.planning_params['min_tip_angle_deg'])
+            self.sp_tip_ang_deg.setValue(t_gate)
+            self.pb_tip.setFormat(f'稳定角 %v° (门禁 {t_gate:.1f}° / 警戒 {t_gate + 2.0:.1f}°)')
+        if 'min_com_margin_m' in m.planning_params:
+            self.sp_com_mgn_mm.setValue(round(float(m.planning_params['min_com_margin_m']) * 1000.0, 1))
+        if 'min_limit_margin_deg' in m.planning_params:
+            self.sp_lim_mgn_deg.setValue(float(m.planning_params['min_limit_margin_deg']))
+        if 'dog_safe_radius_m' in m.planning_params:
+            self.sp_dog_safe_r.setValue(float(m.planning_params['dog_safe_radius_m']))
+
+        # 刷新分工件覆盖与作业报告表（严格按多工件执行顺序展示）
+        wp_ids = [w for w in m.active_workpieces if w in plan.workpieces]
+        self.tbl_wp_report.setRowCount(len(wp_ids))
+        for r, wid in enumerate(wp_ids):
+            ws = plan.workpieces[wid]
+            wc = ws.coverage
+            wt_cnt = ws.weld_task_count if ws.weld_task_count > 0 else ws.scan_task_count
+            top_r = None
+            for rk in UNREACHABLE_REASON_ORDER:
+                rst = ws.unreachable_breakdown.get(rk)
+                if rst and (rst.len_m > 0 or rst.seams > 0):
+                    if top_r is None or rst.len_m > top_r.len_m:
+                        top_r = rst
+            top_str = f'{top_r.label_zh}({top_r.len_m:.2f}m)' if top_r else '全部覆盖'
+            vals = [
+                f'#{r + 1} {wid}',
+                f'{ws.station_count}/{ws.capture_viewpoint_count}/{wt_cnt}',
+                f'{wc.exposed_accessible.len_pct}%',
+                f'{wc.exposed_accessible.full_seams}/{wc.exposed_accessible.total_seams} ({wc.exposed_accessible.full_seam_pct}%)',
+                f'{wc.all_annotated.len_pct}%',
+                top_str,
+            ]
+            for ci, txt in enumerate(vals):
+                it = QTableWidgetItem(txt)
+                if ci in (1, 2, 3, 4):
+                    it.setTextAlignment(Qt.AlignCenter)
+                self.tbl_wp_report.setItem(r, ci, it)
 
         lines = []
         for r in UNREACHABLE_REASON_ORDER:
@@ -739,6 +878,14 @@ class RightInspectorPanel(QWidget):
             f"• 全量长度覆盖: {_fmt(cmp.delta_all_len_pct, '%')} (现 {cmp.target_summary['all_len_pct']}%)",
             f"• 转移路程变化: {_fmt(cmp.delta_transit_distance_m, ' m')}",
         ]
+        if cmp.per_workpiece_deltas:
+            lines.append('--- 分工件变化 ---')
+            for wid, d in cmp.per_workpiece_deltas.items():
+                lines.append(
+                    f"• {wid}: 外露长度 {_fmt(d['delta_exposed_len_pct'], '%')} (现 {d['target_exposed_len_pct']}%) | "
+                    f"外露整缝 {_fmt(d['delta_exposed_full_seam_pct'], '%')} | "
+                    f"站 {_fmt(d['delta_stations'])} / 焊段 {_fmt(d['delta_weld_tasks'])}"
+                )
         self.lbl_compare.setText('\n'.join(lines))
         self.tabs.setCurrentIndex(1)
 
@@ -758,6 +905,7 @@ class RightInspectorPanel(QWidget):
             ]
             overrides[adj_wid] = WorkpiecePlacementOverride(workpiece_id=adj_wid, xyz_m=new_xyz)
 
+        mgn = self.get_margin_params()
         req = ReplanRequest(
             active_workpieces=selected_wps,
             workpiece_overrides=overrides,
@@ -765,8 +913,13 @@ class RightInspectorPanel(QWidget):
             enabled_stances=list(self.cb_stances.currentData()),
             capture_num_viewpoints=int(self.sp_capture_n.value()),
             weld_step_m=round(float(self.sp_weld_step_mm.value()) / 1000.0, 4),
+            min_fcl_clearance_mm=mgn['min_fcl_clearance_mm'],
+            min_tip_angle_deg=mgn['min_tip_angle_deg'],
+            min_com_margin_m=mgn['min_com_margin_m'],
+            min_limit_margin_deg=mgn['min_limit_margin_deg'],
+            dog_safe_radius_m=mgn['dog_safe_radius_m'],
             quality=self.cb_quality.currentData(),
             base_plan_id=self.plan.metadata.plan_id if self.plan else None,
-            note=f"UI 调参重算 ({','.join(selected_wps)}, n={int(self.sp_capture_n.value())})",
+            note=f"UI 调参重算 ({','.join(selected_wps)}, n={int(self.sp_capture_n.value())}, FCL≥{mgn['min_fcl_clearance_mm']}mm)",
         )
         self.replan_submitted.emit(req)

@@ -25,6 +25,7 @@ from shared.config_models import (
     PlanComparisonResponse,
     ReplanRequest,
     SeamOrderUpdateRequest,
+    WorkpieceOrderUpdate,
     WorkpieceTransformUpdate,
 )
 from shared.mission_models import MissionPlan
@@ -247,6 +248,13 @@ class PlannerApiClient:
                 f'/api/v1/workspace/workpieces/{workpiece_id}/transform',
                 json=upd.model_dump(mode='json', exclude_none=True),
             )
+            r.raise_for_status()
+            return r.json()
+
+    def reorder_workpieces(self, workpiece_order: List[str]) -> Dict[str, Any]:
+        req = WorkpieceOrderUpdate(workpiece_order=list(workpiece_order))
+        with self._client(15.0) as c:
+            r = c.put('/api/v1/workspace/workpieces/order', json=req.model_dump(mode='json'))
             r.raise_for_status()
             return r.json()
 

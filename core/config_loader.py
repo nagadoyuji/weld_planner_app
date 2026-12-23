@@ -24,6 +24,7 @@ import yaml
 from shared.config_models import ReplanRequest
 from .cad_manager import ensure_runtime_assets
 from .interfaces import ProcessRuleResolver
+from .nav2d import compute_oriented_obb_2d
 from .transforms import inv_T, wp_pt_to_map, xyzrpy_to_T
 
 # 仓库根目录（weld_planner_app/）
@@ -104,6 +105,7 @@ def rebuild_scene_derived(cfg: Dict[str, Any], app_root: Optional[str] = None) -
         bmax = np.asarray(wp_cfg['bbox_max_m'], dtype=np.float64)
         cmin_m, cmax_m = _compute_transformed_aabb(bmin, bmax, T_map_wp, scale=scale)
         wp_box = (float(cmin_m[0]), float(cmax_m[0]), float(cmin_m[1]), float(cmax_m[1]))
+        wp_obb, z_bounds_map = compute_oriented_obb_2d(bmin, bmax, T_map_wp, scale=scale)
 
         # 可选内缩工装支撑台（默认关闭；如需工作台可在配置启用或作为环境障碍自由添加）
         wp_bottom_z = max(0.05, float(cmin_m[2]))
@@ -115,9 +117,11 @@ def rebuild_scene_derived(cfg: Dict[str, Any], app_root: Optional[str] = None) -
                 float(xyz[0] - 0.5 * stand_xy[0]), float(xyz[0] + 0.5 * stand_xy[0]),
                 float(xyz[1] - 0.5 * stand_xy[1]), float(xyz[1] + 0.5 * stand_xy[1]),
             )
+            stand_obb = (float(xyz[0]), float(xyz[1]), float(wp_obb[2]), 0.5 * stand_xy[0], 0.5 * stand_xy[1])
             stand_size_xyz = [stand_xy[0], stand_xy[1], stand_h]
         else:
             stand_box = None
+            stand_obb = None
             stand_size_xyz = [0.0, 0.0, 0.0]
 
         # 将定义在 workpiece_frame 的压块同步缩放并变换至 map 系（随工件调姿自动联动）
@@ -155,8 +159,11 @@ def rebuild_scene_derived(cfg: Dict[str, Any], app_root: Optional[str] = None) -
             'bbox_min_wp_m': [float(v * scale) for v in bmin],
             'bbox_max_wp_m': [float(v * scale) for v in bmax],
             'wp_box': wp_box,
+            'wp_obb': wp_obb,
+            'z_bounds_map': z_bounds_map,
             'enable_workstand': enable_stand,
             'stand_box': stand_box,
+            'stand_obb': stand_obb,
             'stand_size_xyz_m': stand_size_xyz,
             'wp_z': wp_bottom_z,
             'clamps': clamps_derived,
@@ -183,6 +190,7 @@ def rebuild_scene_derived(cfg: Dict[str, Any], app_root: Optional[str] = None) -
             bmin_l = np.asarray(obs.get('bbox_min_local_m', [-0.2, -0.2, 0.0]), dtype=np.float64)
             bmax_l = np.asarray(obs.get('bbox_max_local_m', [0.2, 0.2, 0.8]), dtype=np.float64)
             cmin, cmax = _compute_transformed_aabb(bmin_l, bmax_l, T_map_obs, scale=scale)
+            obb_2d, z_b = compute_oriented_obb_2d(bmin_l, bmax_l, T_map_obs, scale=scale)
             mesh_rel = str(obs.get('mesh_path', ''))
             env_derived.append({
                 'obstacle_id': oid,
@@ -201,6 +209,8 @@ def rebuild_scene_derived(cfg: Dict[str, Any], app_root: Optional[str] = None) -
                 'center_xyz_m': [round(float(0.5 * (cmin[i] + cmax[i])), 5) for i in range(3)],
                 'size_xyz_m': [round(float(max(0.02, cmax[i] - cmin[i])), 5) for i in range(3)],
                 'aabb_2d': (float(cmin[0]), float(cmax[0]), float(cmin[1]), float(cmax[1])),
+                'obb_2d': obb_2d,
+                'z_bounds_map': z_b,
                 'color_hex': color_hex,
             })
         else:
@@ -209,6 +219,7 @@ def rebuild_scene_derived(cfg: Dict[str, Any], app_root: Optional[str] = None) -
             T_map_obs = xyzrpy_to_T(xyz, rpy_rad)
             half = 0.5 * np.asarray(sz, dtype=np.float64)
             cmin, cmax = _compute_transformed_aabb(-half, +half, T_map_obs, scale=1.0)
+            obb_2d, z_b = compute_oriented_obb_2d(-half, +half, T_map_obs, scale=1.0)
             env_derived.append({
                 'obstacle_id': oid,
                 'name': str(obs.get('name', oid)),
@@ -224,6 +235,8 @@ def rebuild_scene_derived(cfg: Dict[str, Any], app_root: Optional[str] = None) -
                 'T_map_obs': T_map_obs,
                 'matrix_4x4': [[round(float(c), 6) for c in row] for row in T_map_obs.tolist()],
                 'aabb_2d': (float(cmin[0]), float(cmax[0]), float(cmin[1]), float(cmax[1])),
+                'obb_2d': obb_2d,
+                'z_bounds_map': z_b,
                 'color_hex': color_hex,
             })
     cfg['_env_derived'] = env_derived
@@ -413,9 +426,23 @@ def apply_replan_overrides(base_cfg: Dict[str, Any], req: ReplanRequest) -> Dict
     if req.scan_standoff_m is not None:
         ps['scan_standoff_m'] = float(req.scan_standoff_m)
 
-    # 4. 机器狗站姿组合覆写
+    # 4. 机器狗站姿组合与安全裕度门禁覆写
     if req.enabled_stances:
         cfg['stability']['enabled_stances'] = list(req.enabled_stances)
+    if getattr(req, 'min_fcl_clearance_mm', None) is not None:
+        cfg['collision']['min_fcl_clearance_mm'] = float(req.min_fcl_clearance_mm)
+    if getattr(req, 'dog_safe_radius_m', None) is not None:
+        cfg['collision']['dog_safe_radius_m'] = float(req.dog_safe_radius_m)
+    if getattr(req, 'min_tip_angle_deg', None) is not None:
+        v_tip = float(req.min_tip_angle_deg)
+        cfg['stability']['weld_scan_min_tip_angle_deg'] = v_tip
+        cfg['stability']['hud_warn_tip_angle_deg'] = max(v_tip + 2.0, float(cfg['stability'].get('hud_warn_tip_angle_deg', 21.0)))
+    if getattr(req, 'min_com_margin_m', None) is not None:
+        v_mgn = float(req.min_com_margin_m)
+        cfg['stability']['weld_scan_min_margin_m'] = v_mgn
+        cfg['stability']['hud_warn_margin_m'] = max(v_mgn + 0.03, float(cfg['stability'].get('hud_warn_margin_m', 0.11)))
+    if getattr(req, 'min_limit_margin_deg', None) is not None:
+        cfg['arm_model']['min_limit_margin_deg'] = float(req.min_limit_margin_deg)
 
     # 5. 焊接工艺分段、焊接轨迹步距与焊缝顺序覆写
     wp_proc = cfg['welding_process']
@@ -457,12 +484,34 @@ class ConfigProcessResolver(ProcessRuleResolver):
         wa_cands = [float(a) for a in proc['work_angle_deg_candidates'] if wa_lo - 1e-6 <= float(a) <= wa_hi + 1e-6]
         if wa_cands:
             proc['work_angle_deg_candidates'] = wa_cands
+        wa_fine = [
+            float(a) for a in proc.get('work_angle_deg_fine_candidates', [20.0, -20.0])
+            if wa_lo - 1e-6 <= float(a) <= wa_hi + 1e-6 and float(a) not in proc['work_angle_deg_candidates']
+        ]
+        proc['work_angle_deg_fine_candidates'] = wa_fine
 
         if proc.get('roll_angle_range_deg') is not None:
             r_lo, r_hi = [float(v) for v in proc['roll_angle_range_deg']]
             r_cands = [float(r) for r in proc['roll_deg_candidates'] if r_lo - 1e-6 <= float(r) <= r_hi + 1e-6]
             if r_cands:
                 proc['roll_deg_candidates'] = r_cands
+            r_fine = [
+                float(r) for r in proc.get('roll_deg_fine_candidates', [30.0, -30.0, 60.0, -60.0, 120.0, -120.0, 150.0, -150.0])
+                if r_lo - 1e-6 <= float(r) <= r_hi + 1e-6 and float(r) not in proc['roll_deg_candidates']
+            ]
+            proc['roll_deg_fine_candidates'] = r_fine
+        else:
+            proc['roll_deg_fine_candidates'] = [
+                float(r) for r in proc.get('roll_deg_fine_candidates', [30.0, -30.0, 60.0, -60.0, 120.0, -120.0, 150.0, -150.0])
+                if float(r) not in proc['roll_deg_candidates']
+            ]
+
+        tr_lo, tr_hi = [float(v) for v in proc.get('travel_angle_range_deg', [-15.0, 15.0])]
+        base_tr = float(proc.get('travel_angle_deg', 0.0))
+        proc['travel_angle_deg_fine_candidates'] = [
+            float(t) for t in proc.get('travel_angle_deg_fine_candidates', [8.0, -8.0])
+            if tr_lo - 1e-6 <= float(t) <= tr_hi + 1e-6 and abs(float(t) - base_tr) > 1e-6
+        ]
 
         so_lo, so_hi = [float(v) for v in proc.get('wire_stickout_range_m', [0.008, 0.015])]
         proc['wire_stickout_m'] = max(so_lo, min(so_hi, float(proc['wire_stickout_m'])))

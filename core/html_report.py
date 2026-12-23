@@ -176,6 +176,20 @@ def generate_html_report(plan: MissionPlan) -> str:
   <div class="gate-strip" id="gate-strip"></div>
   <div class="grid-kpi" id="kpi-cards"></div>
 
+  <div class="card" style="margin-bottom:18px;">
+    <h2>分工件覆盖与作业汇总（按当前多工件执行顺序）</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>顺序</th><th>工件 ID</th><th>名称</th><th>焊接站 / 采集点 / 焊段</th>
+          <th>外露可接近 · 长度覆盖</th><th>外露可接近 · 整缝覆盖</th>
+          <th>全量标注 · 长度覆盖</th><th>全量标注 · 整缝覆盖</th><th>主要受限原因</th>
+        </tr>
+      </thead>
+      <tbody id="wp-summary-tbody"></tbody>
+    </table>
+  </div>
+
   <div class="grid-2">
     <div class="card">
       <h2>车间 2D 站位与避障路线示意（map 坐标系）</h2>
@@ -264,6 +278,25 @@ def generate_html_report(plan: MissionPlan) -> str:
     `<div class="card"><div class="kpi-title">${{t}}</div><div class="kpi-val">${{v}}</div><div class="kpi-sub">${{s}}</div></div>`
   ).join('');
 
+  // 分工件覆盖与作业汇总表
+  document.getElementById('wp-summary-tbody').innerHTML = M.active_workpieces.map((wid, idx) => {{
+    const w = D.workpieces[wid];
+    if (!w) return '';
+    const wc = w.coverage;
+    const ub = w.unreachable_breakdown || {{}};
+    const topR = Object.entries(ub).filter(([, v]) => v.len_m > 0 || v.seams > 0).sort((a, b) => b[1].len_m - a[1].len_m)[0];
+    const topStr = topR ? `${{topR[1].label_zh}} (${{topR[1].len_m.toFixed(2)}}m)` : '无不可达';
+    return `<tr>
+      <td>#${{idx + 1}}</td><td><b>${{w.workpiece_id}}</b></td><td>${{w.label}}</td>
+      <td>${{w.station_count}} 站 / ${{w.capture_viewpoint_count||0}} 采 / ${{w.weld_task_count||w.scan_task_count}} 焊</td>
+      <td><b>${{wc.exposed_accessible.len_pct}}%</b> (${{wc.exposed_accessible.covered_len_m.toFixed(2)}}/${{wc.exposed_accessible.total_len_m.toFixed(2)}}m)</td>
+      <td>${{wc.exposed_accessible.full_seam_pct}}% (${{wc.exposed_accessible.full_seams}}/${{wc.exposed_accessible.total_seams}})</td>
+      <td>${{wc.all_annotated.len_pct}}% (${{wc.all_annotated.covered_len_m.toFixed(2)}}/${{wc.all_annotated.total_len_m.toFixed(2)}}m)</td>
+      <td>${{wc.all_annotated.full_seam_pct}}% (${{wc.all_annotated.full_seams}}/${{wc.all_annotated.total_seams}})</td>
+      <td>${{topStr}}</td>
+    </tr>`;
+  }}).join('');
+
   // 7 类原因柱图
   const rColors = {{
     placement_or_self_occluded: '#64748b', weld_ik_or_reach_fail: '#f97316',
@@ -288,13 +321,20 @@ def generate_html_report(plan: MissionPlan) -> str:
       <div class="bar-num">${{v}} 站</div>
     </div>`).join('') : '<div class="sub">无站位</div>';
 
-  // 2D SVG 平面图
+  // 2D SVG 平面图（严格按 4x4 矩阵投影工件真实旋转轮廓）
   const svg = document.getElementById('floor-svg');
+  const wpCorners2D = (w) => {{
+    const mat = w.T_map_workpiece.matrix_4x4;
+    const b0 = w.bbox_min_wp_m, b1 = w.bbox_max_wp_m;
+    const loc = [[b0[0], b0[1]], [b1[0], b0[1]], [b1[0], b1[1]], [b0[0], b1[1]]];
+    return loc.map(([lx, ly]) => [
+      mat[0][0]*lx + mat[0][1]*ly + mat[0][3],
+      mat[1][0]*lx + mat[1][1]*ly + mat[1][3],
+    ]);
+  }};
   const xs = [D.start_pose_map_xyyaw[0]], ys = [D.start_pose_map_xyyaw[1]];
   Object.values(D.workpieces).forEach(w => {{
-    const ox = w.T_map_workpiece.xyz_m[0], oy = w.T_map_workpiece.xyz_m[1];
-    xs.push(ox + w.bbox_min_wp_m[0], ox + w.bbox_max_wp_m[0]);
-    ys.push(oy + w.bbox_min_wp_m[1], oy + w.bbox_max_wp_m[1]);
+    wpCorners2D(w).forEach(([wx, wy]) => {{ xs.push(wx); ys.push(wy); }});
   }});
   D.weld_stations.forEach(s => {{
     xs.push(s.dog_pose_map_xyyaw[0]); ys.push(s.dog_pose_map_xyyaw[1]);
@@ -307,10 +347,11 @@ def generate_html_report(plan: MissionPlan) -> str:
   const px = x => (ox + x * sc).toFixed(1), py = y => (oy - y * sc).toFixed(1);
   let g = '';
   Object.values(D.workpieces).forEach(w => {{
-    const cx = w.T_map_workpiece.xyz_m[0], cy = w.T_map_workpiece.xyz_m[1];
-    const x0 = cx + w.bbox_min_wp_m[0], x1 = cx + w.bbox_max_wp_m[0];
-    const y0 = cy + w.bbox_min_wp_m[1], y1 = cy + w.bbox_max_wp_m[1];
-    g += `<rect x="${{px(x0)}}" y="${{py(y1)}}" width="${{((x1-x0)*sc).toFixed(1)}}" height="${{((y1-y0)*sc).toFixed(1)}}" fill="rgba(56,189,248,.16)" stroke="#38bdf8" stroke-width="2" rx="4"/>`;
+    const pts2 = wpCorners2D(w);
+    const polyStr = pts2.map(([wx, wy]) => `${{px(wx)}},${{py(wy)}}`).join(' ');
+    const cx = pts2.reduce((a, p) => a + p[0], 0) / 4;
+    const cy = pts2.reduce((a, p) => a + p[1], 0) / 4;
+    g += `<polygon points="${{polyStr}}" fill="rgba(56,189,248,.16)" stroke="#38bdf8" stroke-width="2"/>`;
     g += `<text x="${{px(cx)}}" y="${{py(cy)}}" fill="#bae6fd" font-size="12" text-anchor="middle">${{w.workpiece_id}}</text>`;
   }});
   D.weld_stations.forEach(s => {{

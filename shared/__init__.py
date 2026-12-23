@@ -30,6 +30,7 @@ from .config_models import (
     ReplanRequest,
     SceneSummary,
     SeamOrderUpdateRequest,
+    WorkpieceOrderUpdate,
     WorkpiecePlacementOverride,
     WorkpieceTransformUpdate,
 )
@@ -83,6 +84,7 @@ __all__ = [
     'ReplanRequest',
     'SceneSummary',
     'SeamOrderUpdateRequest',
+    'WorkpieceOrderUpdate',
     'WorkpiecePlacementOverride',
     'WorkpieceTransformUpdate',
     'ArmScanKeyPose',
