@@ -53,17 +53,105 @@ QMainWindow, QWidget { background-color: #0f172a; color: #f1f5f9; font-family: "
 QToolBar { background-color: #1e293b; border-bottom: 1px solid #334155; spacing: 6px; padding: 4px 8px; }
 QGroupBox { border: 1px solid #334155; border-radius: 6px; margin-top: 8px; padding-top: 10px; font-weight: 600; color: #cbd5e1; }
 QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
+
+/* 按钮悬停 / 按下 / 选中反馈 */
 QPushButton { background-color: #1e293b; border: 1px solid #475569; border-radius: 5px; padding: 5px 10px; color: #e2e8f0; }
-QPushButton:hover { background-color: #334155; }
-QPushButton#primaryBtn { background-color: #0284c7; border-color: #0ea5e9; color: #ffffff; font-weight: 700; }
-QPushButton#primaryBtn:hover { background-color: #0369a1; }
-QPushButton#accentBtn { background-color: #ea580c; border-color: #f97316; color: #ffffff; font-weight: 700; }
-QPushButton#accentBtn:hover { background-color: #c2410c; }
+QPushButton:hover { background-color: #2b4162; border: 1px solid #38bdf8; color: #ffffff; }
+QPushButton:pressed { background-color: #0369a1; border: 1px solid #7dd3fc; padding-top: 6px; padding-bottom: 4px; color: #ffffff; }
+QPushButton:checked { background-color: #0284c7; border: 1px solid #7dd3fc; color: #ffffff; font-weight: 700; }
+QPushButton#primaryBtn { background-color: #0284c7; border: 1px solid #38bdf8; color: #ffffff; font-weight: 700; }
+QPushButton#primaryBtn:hover { background-color: #0ea5e9; border: 1px solid #bae6fd; }
+QPushButton#primaryBtn:pressed { background-color: #0369a1; border: 1px solid #e0f2fe; padding-top: 6px; padding-bottom: 4px; }
+QPushButton#accentBtn { background-color: #ea580c; border: 1px solid #fb923c; color: #ffffff; font-weight: 700; }
+QPushButton#accentBtn:hover { background-color: #f97316; border: 1px solid #fed7aa; }
+QPushButton#accentBtn:pressed { background-color: #c2410c; border: 1px solid #ffedd5; padding-top: 6px; padding-bottom: 4px; }
+
+/* 输入框与下拉选择器悬停/聚焦反馈 */
 QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox { background-color: #0b1220; border: 1px solid #334155; border-radius: 4px; padding: 4px 6px; color: #f8fafc; }
-QTableWidget, QTreeWidget { background-color: #0b1220; border: 1px solid #334155; alternate-background-color: #111c30; selection-background-color: #1d4ed8; }
-QHeaderView::section { background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; padding: 4px; }
+QLineEdit:focus, QComboBox:hover, QComboBox:focus, QDoubleSpinBox:hover, QSpinBox:hover { border: 1px solid #38bdf8; background-color: #132038; }
+QComboBox QAbstractItemView { background-color: #0f172a; border: 1px solid #38bdf8; color: #f1f5f9; selection-background-color: #2563eb; selection-color: #ffffff; outline: 0; }
+QComboBox QAbstractItemView::item { padding: 6px 8px; }
+QComboBox QAbstractItemView::item:hover { background-color: #1e3a5f; color: #ffffff; }
+
+/* 焊缝与工件表格/树形列表：高对比悬停高亮 + 电光蓝点击选中（失焦仍保持高亮） */
+QTableWidget, QTreeWidget {
+    background-color: #0b1220;
+    border: 1px solid #334155;
+    border-radius: 4px;
+    alternate-background-color: #101b2e;
+    gridline-color: #1e293b;
+    selection-background-color: #2563eb;
+    selection-color: #ffffff;
+    outline: 0;
+}
+QTableWidget::item, QTreeWidget::item {
+    padding: 4px 6px;
+    border-bottom: 1px solid #162235;
+}
+QTableWidget::item:hover, QTreeWidget::item:hover {
+    background-color: #1e3a5f;
+    color: #ffffff;
+    border-top: 1px solid #38bdf8;
+    border-bottom: 1px solid #38bdf8;
+}
+QTableWidget::item:selected, QTableWidget::item:selected:!active,
+QTreeWidget::item:selected, QTreeWidget::item:selected:!active {
+    background-color: #2563eb;
+    color: #ffffff;
+    font-weight: 700;
+    border-top: 1px solid #7dd3fc;
+    border-bottom: 1px solid #7dd3fc;
+}
+QTableWidget::item:selected:hover, QTreeWidget::item:selected:hover {
+    background-color: #3b82f6;
+    color: #ffffff;
+    border-top: 1px solid #bae6fd;
+    border-bottom: 1px solid #bae6fd;
+}
+
+/* 工件多选勾选框：胶囊式悬停、按下与勾选高亮 */
+QCheckBox {
+    spacing: 8px;
+    padding: 5px 8px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    color: #e2e8f0;
+}
+QCheckBox:hover {
+    background-color: #1e3a5f;
+    border: 1px solid #38bdf8;
+    color: #ffffff;
+}
+QCheckBox:pressed {
+    background-color: #1d4ed8;
+    border: 1px solid #7dd3fc;
+}
+QCheckBox:checked {
+    background-color: #172554;
+    border: 1px solid #2563eb;
+    color: #f8fafc;
+    font-weight: 600;
+}
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 2px solid #64748b;
+    background-color: #0b1220;
+}
+QCheckBox::indicator:hover {
+    border-color: #38bdf8;
+    background-color: #1e3a5f;
+}
+QCheckBox::indicator:checked {
+    background-color: #0ea5e9;
+    border-color: #7dd3fc;
+}
+
+QHeaderView::section { background-color: #1e293b; color: #cbd5e1; font-weight: 600; border: 1px solid #334155; padding: 5px 4px; }
 QTabWidget::pane { border: 1px solid #334155; border-radius: 4px; }
 QTabBar::tab { background-color: #1e293b; color: #94a3b8; padding: 6px 12px; border-top-left-radius: 4px; border-top-right-radius: 4px; }
+QTabBar::tab:hover { background-color: #283c59; color: #f8fafc; }
 QTabBar::tab:selected { background-color: #0f172a; color: #38bdf8; font-weight: 700; border-bottom: 2px solid #38bdf8; }
 QProgressBar { background-color: #0b1220; border: 1px solid #334155; border-radius: 4px; text-align: center; color: #f8fafc; }
 QProgressBar::chunk { background-color: #0ea5e9; border-radius: 3px; }

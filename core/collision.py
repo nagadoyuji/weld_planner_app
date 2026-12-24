@@ -22,6 +22,7 @@ import trimesh
 from scipy.ndimage import distance_transform_edt
 
 from .kinematics_zu7 import Zu7Kinematics
+from .nav2d import pt_in_box
 from .torch_sensor import BentTorchSensorModel
 from .transforms import inv_T, unit
 
@@ -501,11 +502,30 @@ class ComponentCollisionAuditor:
             ))
         self.self_pairs = build_self_collision_pairs(self.arm_capsules, sensor_enabled=torch_g.sensor_enabled)
 
-        # 3. 机器狗机身 FCL 盒与门禁参数
+        # 3. 机器狗机身 FCL 盒、禁入正下方区域与门禁参数
         self.dog_box_sz = np.asarray(cfg['robot']['dog_body_box_size_m'], dtype=np.float64)
         self.dog_box_center = np.asarray(cfg['robot']['dog_body_box_center_xyz_m'], dtype=np.float64)
         self.min_clr_mm = float(cfg['collision']['min_fcl_clearance_mm'])
         self.min_ground_m = float(cfg['collision']['min_ground_clearance_m'])
+
+        # 严禁机械臂/焊枪/传感器钻入任意工件或架空环境障碍物正下方投影区
+        self.no_under_zones: List[Tuple[str, Tuple[float, float, float, float, float], float]] = []
+        active_wids = list(cfg['scene'].get('workpiece_order', [wid]))
+        for w_id in active_wids:
+            w_ent = cfg.get('_wp_derived', {}).get(w_id)
+            if w_ent is None:
+                continue
+            w_obb = w_ent.get('wp_obb')
+            w_z = float(w_ent.get('z_bounds_map', (w_ent.get('wp_z', 0.0), 1.0))[0])
+            if w_obb is not None and w_z > 0.03:
+                self.no_under_zones.append((f'workpiece:{w_id}', w_obb, w_z))
+        for obs in cfg.get('_env_derived', []) or []:
+            if not obs.get('enabled', True):
+                continue
+            o_obb = obs.get('obb_2d')
+            o_z = float(obs.get('z_bounds_map', (0.0, 1.0))[0])
+            if o_obb is not None and o_z > 0.03:
+                self.no_under_zones.append((f"env:{obs.get('obstacle_id', 'obs')}", o_obb, o_z))
 
         # 4. 3D ESDF 快速粗筛场（含全部上传的环境 CAD 网格）
         esdf_vox = float(cfg['collision'].get('esdf_voxel_m', 0.018))
@@ -612,6 +632,12 @@ class ComponentCollisionAuditor:
 
         if np.any(pts[:, 2] - rads < 0.0):
             return False
+        if self.no_under_zones:
+            for pt_w, r_w in zip(pts, rads):
+                pz = float(pt_w[2])
+                for _, z_obb, z_bot in self.no_under_zones:
+                    if pz < z_bot - 0.008 and pt_in_box(float(pt_w[0]), float(pt_w[1]), z_obb, margin=max(0.0, float(r_w) - 0.005)):
+                        return False
         if np.any(self.esdf.query_points(pts) - rads < tol_m):
             return False
 
@@ -709,6 +735,35 @@ class ComponentCollisionAuditor:
                 min_pair = ('sensor_box', 'ground')
             if g_sbox < self.min_ground_m * 1000.0 and early_stop_mm is not None:
                 return {'min_clearance_mm': round(g_sbox, 3), 'min_pair': ('sensor_box', 'ground'), 'collision': True, 'fov_visible': False, 'fov_blocked_rays': -1}
+
+        # 1b. 严禁机械臂/焊枪/传感器任意部件钻入工件或架空障碍物正下方空间
+        if (not dog_only) and self.no_under_zones:
+            for pname, p0, p1, rad, _ in caps_spec:
+                pm = 0.5 * (p0 + p1)
+                pad_xy = max(0.0, float(rad) - 0.005)
+                for zname, z_obb, z_bot in self.no_under_zones:
+                    z_lim = z_bot - 0.005
+                    for pt_c in (p0, pm, p1):
+                        if float(pt_c[2]) < z_lim and pt_in_box(float(pt_c[0]), float(pt_c[1]), z_obb, margin=pad_xy):
+                            return {
+                                'min_clearance_mm': -1.0,
+                                'min_pair': (pname, f'under:{zname}'),
+                                'collision': True,
+                                'fov_visible': False,
+                                'fov_blocked_rays': -1,
+                            }
+            if asm.sensor_enabled:
+                sc = T_map_sbox[:3, 3]
+                s_rad = 0.5 * float(min(asm.sensor_box))
+                for zname, z_obb, z_bot in self.no_under_zones:
+                    if float(sc[2]) < z_bot - 0.005 and pt_in_box(float(sc[0]), float(sc[1]), z_obb, margin=max(0.0, s_rad - 0.005)):
+                        return {
+                            'min_clearance_mm': -1.0,
+                            'min_pair': ('sensor_box', f'under:{zname}'),
+                            'collision': True,
+                            'fov_visible': False,
+                            'fov_blocked_rays': -1,
+                        }
 
         # 2. 精确碰撞距离检测（C++ FCL 主路径 / trimesh-BVH 备路径）
         # 2a. 快速解析自碰撞早停预检（在分配 17 个 C++ FCL 对象前先拦截明显焊枪/相机自碰，提速约 2~3 倍）

@@ -30,6 +30,7 @@ from .dual_reach_planner import DualReachabilityPlanner, get_workpiece_seams_raw
 from .kinematics_zu7 import Zu7Kinematics
 from .nav2d import extract_env_obbs_2d, outward_dir, plan_transit_path_map, staging_pose
 from .q2b_posture import WholeBodyCoM, make_station_transforms
+from .station_transit_planner import plan_station_all_weld_transits
 from .torch_sensor import BentTorchSensorModel
 from .transforms import map_xy_to_wp, map_xyyaw_to_wp, rot_to_rpy, wp_xyyaw_to_map
 
@@ -107,6 +108,12 @@ def _sequence_stations_and_tasks(
     global_stations: List[Dict[str, Any]] = []
     total_transit_m = 0.0
     global_task_ord = 0
+
+    # 惰性初始化站内空程过渡规划所需模型（按工件缓存 17 部件 FCL 审查器，供常规规划与快速重排复用）
+    kin_tr: Optional[Zu7Kinematics] = None
+    torch_tr: Optional[BentTorchSensorModel] = None
+    com_tr: Optional[WholeBodyCoM] = None
+    aud_by_wp: Dict[str, ComponentCollisionAuditor] = {}
 
     for wp_idx, wid in enumerate(active_wps, start=1):
         we = cfg['_wp_derived'][wid]
@@ -220,6 +227,20 @@ def _sequence_stations_and_tasks(
                 for k_priv in list(task.keys()):
                     if k_priv.startswith('_'):
                         task.pop(k_priv, None)
+
+            # 在最终工艺焊序与编号确定后，为本站全部焊缝执行多轴防甩动解缠并规划 100% 无碰/防失稳空程过渡与安全归位轨迹
+            if st.get('weld_tasks'):
+                if kin_tr is None:
+                    kin_tr = Zu7Kinematics.from_config(
+                        cfg, limit_margin_deg=float(cfg['arm_model']['min_limit_margin_deg']) + 0.5,
+                    )
+                    torch_tr = BentTorchSensorModel(cfg, kin_tr)
+                    com_tr = WholeBodyCoM(cfg, torch_tr.payload_mass_kg, torch_tr.payload_centroid_m)
+                if wid not in aud_by_wp:
+                    aud_by_wp[wid] = ComponentCollisionAuditor(wid, cfg, kin_tr, torch_tr, build_esdf=True)
+                plan_station_all_weld_transits(
+                    st, we['wp_obb'], T_wp_map, cfg, kin_tr, torch_tr, com_tr, aud_by_wp[wid],
+                )
 
             global_stations.append(st)
             cur_pose = dst_stage
@@ -675,6 +696,30 @@ def reorder_existing_plan(
     plan_d['metadata']['mission_totals'] = totals
     plan_d['metadata']['overall_coverage'] = overall_cov
     plan_d['metadata']['overall_unreachable_breakdown'] = overall_reasons
+
+    # 同步刷新重排后（含新空程过渡轨迹）的全局验证门禁指标
+    if new_stations and isinstance(plan_d['metadata'].get('verification'), dict):
+        ver = plan_d['metadata']['verification']
+        min_f_r = min(float(s['min_fcl_clearance_mm']) for s in new_stations)
+        min_t_r = min(float(s['stability']['min_tip_angle_deg']) for s in new_stations)
+        min_m_r = min(float(s['stability']['min_margin_m']) for s in new_stations)
+        min_clr_g = float(cfg['collision']['min_fcl_clearance_mm'])
+        min_tip_g = float(cfg['stability']['weld_scan_min_tip_angle_deg'])
+        min_mgn_g = float(cfg['stability']['weld_scan_min_margin_m'])
+        ver['global_min_fcl_mm'] = round(min_f_r, 3)
+        ver['global_min_tip_angle_deg'] = round(min_t_r, 2)
+        ver['global_min_margin_m'] = round(min_m_r, 4)
+        ver['fcl_collisions'] = 0 if min_f_r >= min_clr_g else 1
+        ver['com_unstable_count'] = 0 if (min_t_r >= min_tip_g and min_m_r >= min_mgn_g) else 1
+        ver['all_gates_passed'] = bool(
+            ver.get('fk_max_pos_err_m', 0.0) < 1e-4
+            and ver.get('tf_roundtrip_max_err_m', 0.0) < 1e-6
+            and ver.get('home_q_static_ok', True)
+            and min_f_r >= min_clr_g
+            and min_t_r >= min_tip_g
+            and min_m_r >= min_mgn_g
+        )
+
     plan_d['metadata']['note'] = '焊缝工艺顺序快速重排'
     return MissionPlan.model_validate(plan_d)
 

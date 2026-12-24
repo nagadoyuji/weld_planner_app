@@ -137,6 +137,20 @@ def build_team_handoff_json(
                 'transition_trajectory_q_rad': [],
             }
 
+        def _pack_transit(tr_obj: Any) -> Optional[Dict[str, Any]]:
+            if tr_obj is None:
+                return None
+            return {
+                'from': tr_obj.from_label,
+                'to': tr_obj.to_label,
+                'via_mode': tr_obj.via_mode,
+                'num_waypoints': int(tr_obj.num_waypoints),
+                'waypoints_q_rad': [[round(float(v), 6) for v in q] for q in tr_obj.waypoints_q_rad],
+                'waypoints_tcp_wp_xyz_rpy': [[round(float(v), 5) for v in p] for p in tr_obj.waypoints_tcp_pose_wp],
+                'min_fcl_clearance_mm': round(float(tr_obj.min_fcl_clearance_mm), 3),
+                'min_tip_angle_deg': round(float(tr_obj.min_tip_angle_deg), 2),
+            }
+
         stage3: List[Dict[str, Any]] = []
         for wt in st.weld_tasks:
             stage3.append({
@@ -153,6 +167,7 @@ def build_team_handoff_json(
                     'roll_deg': round(float(wt.roll_deg), 2),
                     'step_arc_m': round(float(wt.weld_trajectory.step_arc_m), 4),
                 },
+                'transit_from_prev': _pack_transit(wt.transit_from_prev),
                 'approach_pose': {
                     'tcp_pose_wp_xyz_rpy': _pose6d_to_xyz_rpy(wt.approach_pose.tcp_pose_wp),
                     'arm_q_rad': [round(float(v), 6) for v in wt.approach_pose.q_rad],
@@ -182,6 +197,7 @@ def build_team_handoff_json(
             'stage1_dog_navigation': stage1,
             'stage2_capture_registration': stage2,
             'stage3_welding_tasks': stage3,
+            'stage3_return_home': _pack_transit(st.return_home_transit),
         })
 
     return {
@@ -197,7 +213,8 @@ def build_team_handoff_json(
             'workpieces.<id>.T_map_workpiece_xyz_rpy': '离线规划使用的工件在 map 坐标系下的参考摆放位姿 [x, y, z, rx, ry, rz] (m, rad)；在线执行时以实测粗/精配准位姿替代。',
             'stations[].stage1_dog_navigation': '【阶段一：机器狗点位】dog_pose_wp_xyyaw 为工件系下停站位姿 [x, y, yaw]；stance 为站姿档位（stand/lean_fwd/crouch/crouch_lean/kneel）；body_z_pitch_roll 为机身质心参考高度与姿态 [z(m), pitch(rad), roll(rad)]；transit_path_wp_xy 为上一站至本站的 2D 避障路径点序列 [[x, y], ...]。',
             'stations[].stage2_capture_registration': '【阶段二：采集点位与轨迹】每站选取 n 个高工件覆盖率、高几何特征点云采集视点（viewpoints，含 camera_pose_wp_xyz_rpy 相机光心位姿、tcp_pose_wp_xyz_rpy 焊枪 TCP 位姿、arm_q_rad 机械臂关节角、单点覆盖率 coverage_pct 与几何特征显著度 feature_score），以及连接收臂位与各采集点的无碰/无自碰关节过渡轨迹 transition_trajectory_q_rad。',
-            'stations[].stage3_welding_tasks': '【阶段三：焊接轨迹】按工艺焊序 weld_order 排列的焊接任务列表；每条任务含工艺参数 process（干伸长/工作角/行走角/滚转角/采样步距）、焊前安全趋近位 approach_pose、等弧长连续焊接轨迹 weld_trajectory（s_m 累计弧长、tcp_pose_wp_xyz_rpy 工件系焊丝尖 TCP 位姿、arm_q_rad 机械臂关节角）与收弧安全撤回位 retract_pose。',
+            'stations[].stage3_welding_tasks': '【阶段三：焊接与焊缝间空程轨迹】按工艺焊序 weld_order 排列的焊接任务列表；每条任务含工艺参数 process、前序姿态（末采集点 CAPn 或上一焊缝撤回位）至本焊缝趋近位的无碰撞/防失稳空程过渡轨迹 transit_from_prev（含 waypoints_q_rad 关节路点与 waypoints_tcp_wp_xyz_rpy 工件系 TCP 位姿，以及全程最小 FCL 间隙和最小抗倾覆稳定角）、焊前安全趋近位 approach_pose、等弧长连续焊接轨迹 weld_trajectory 与收弧安全撤回位 retract_pose。',
+            'stations[].stage3_return_home': '【阶段三收尾：安全归位空程轨迹】本站最后一条焊缝收弧撤回后，机械臂在保持 0 碰撞与整机 3D 重心稳定前提下返回折叠收臂位 home_q 的连续关节与 TCP 轨迹。',
         },
         'schema_version': plan.schema_version,
         'plan_id': plan.metadata.plan_id,

@@ -295,9 +295,9 @@ def plan_segment_weld_trajectory(
     )
     rec = active[best_bid]
 
-    # 求解焊前安全趋近位 approach_pose 与收弧安全撤回位 retract_pose
-    app_cands = [approach_off, 0.045, 0.030, 0.015, 0.0]
-    ret_cands = [retract_off, 0.045, 0.030, 0.015, 0.0]
+    # 求解焊前安全趋近位 approach_pose 与收弧安全撤回位 retract_pose（严禁 0.0 mm 零退刀孤岛死锁，至少保留 >= 15 mm 真实可进出空间）
+    app_cands = [approach_off, 0.045, 0.030, 0.020, 0.015]
+    ret_cands = [retract_off, 0.045, 0.030, 0.020, 0.015]
     app_res = _solve_offset_weld_pose(
         frames_tcp[0], g_vecs[0], app_cands, rec['qs'][0],
         T_l0_inv, T_link0, T_base, pose_map, poly_half, dog_m, dog_mp,

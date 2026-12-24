@@ -31,6 +31,7 @@
        与内部自碰（必要时自动启用抬升中间点或 6-DoF RRT-Connect 绕障）。
 ================================================================================
 """
+import itertools
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -41,6 +42,7 @@ import trimesh
 from .collision import ComponentCollisionAuditor
 from .kinematics_zu7 import Zu7Kinematics
 from .q2b_posture import WholeBodyCoM
+from .station_transit_planner import find_outer_side_j1_rad, unwrap_joint_vec_to_ref
 from .torch_sensor import BentTorchSensorModel
 from .transforms import T_to_pose6d_dict, inv_T, map_pt_to_wp, rodrigues, unit
 
@@ -115,33 +117,14 @@ def _unwrap_j6_wall_free(q: np.ndarray, kin: Zu7Kinematics) -> np.ndarray:
     return out
 
 
-def _align_q_continuous(q_prev: np.ndarray, q_next: np.ndarray, kin: Zu7Kinematics) -> np.ndarray:
-    """将目标关节角就近对齐到前驱角，同时禁止 J6 跨过 +90° (mod 360°) 线缆自碰禁区墙。"""
-    q = np.asarray(q_next, dtype=np.float64).copy()
-    wall_rad = math.radians(90.0)
-    for j in range(6):
-        cands = [q[j] + k * 2.0 * math.pi for k in (-2, -1, 0, 1, 2)]
-        cands = [v for v in cands if kin.q_lo[j] - 1e-6 <= v <= kin.q_hi[j] + 1e-6]
-        if not cands:
-            continue
-        if j == 5:
-            # 筛选不跨越 k*2pi + pi/2 线缆禁区墙的候选
-            safe_c = []
-            for v in cands:
-                lo_v, hi_v = min(float(q_prev[5]), v), max(float(q_prev[5]), v)
-                crosses = False
-                for wk in (-1, 0, 1):
-                    w = wall_rad + wk * 2.0 * math.pi
-                    if lo_v < w < hi_v:
-                        crosses = True
-                        break
-                if not crosses:
-                    safe_c.append(v)
-            pool = safe_c if safe_c else cands
-            q[5] = min(pool, key=lambda v: abs(v - float(q_prev[5])))
-        else:
-            q[j] = min(cands, key=lambda v: abs(v - float(q_prev[j])))
-    return q
+def _align_q_continuous(
+    q_prev: np.ndarray,
+    q_next: np.ndarray,
+    kin: Zu7Kinematics,
+    prefer_outer_j1_rad: Optional[float] = None,
+) -> np.ndarray:
+    """将目标关节角就近对齐到前驱角，禁止 J6 跨过 +90° 线缆禁区墙并在 180° 平手时优先外侧旋转。"""
+    return unwrap_joint_vec_to_ref(q_prev, q_next, kin, prefer_outer_j1_rad=prefer_outer_j1_rad)
 
 
 def _ray_unobstructed(
@@ -349,39 +332,57 @@ def _plan_safe_joint_segment(
     com_eval: WholeBodyCoM,
     aud: ComponentCollisionAuditor,
     min_clr_mm: float,
+    prefer_outer_j1_rad: Optional[float] = None,
 ) -> Tuple[List[np.ndarray], float, float]:
-    """规划两点间无外碰、无自碰、不越限的机械臂关节过渡折线（直线 -> 安全中转 -> RRT-Connect）。"""
-    q_b = _align_q_continuous(q_a, q_b_raw, kin)
+    """规划两点间无外碰、无自碰、零失稳且优先外侧移动的机械臂关节过渡折线（直线 -> 外侧收肘中转 -> RRT-Connect）。"""
+    q_b = _align_q_continuous(q_a, q_b_raw, kin, prefer_outer_j1_rad=prefer_outer_j1_rad)
     ok, c_min, t_min = _segment_is_safe(
         q_a, q_b, T_link0, T_base, pose_map, poly_half, dog_m, dog_mp,
-        kin, com_eval, aud, min_clr_mm,
+        kin, com_eval, aud, min_clr_mm, step_rad=0.10,
     )
     if ok:
         return [q_a.copy(), q_b.copy()], c_min, t_min
 
-    # 1. 尝试经安全中转点（折叠收臂位 home_q，或肩/肘微抬过渡位）
+    # 1. 尝试经外侧收肘中转位 / 安全收臂位 home_q / 肩肘微抬过渡位
     mid_q = 0.5 * (q_a + q_b)
-    vias = [
-        _align_q_continuous(q_a, q_home, kin),
+    vias: List[np.ndarray] = [
         np.clip(mid_q + np.array([0.0, -0.25, 0.15, 0.0, 0.0, 0.0]), kin.q_lo + 0.02, kin.q_hi - 0.02),
         np.clip(mid_q + np.array([0.0, 0.25, -0.20, 0.0, 0.0, 0.0]), kin.q_lo + 0.02, kin.q_hi - 0.02),
         np.clip(np.array([mid_q[0], q_home[1], q_home[2], q_home[3], q_home[4], 0.0]), kin.q_lo + 0.02, kin.q_hi - 0.02),
     ]
+    if prefer_outer_j1_rad is not None:
+        vias.insert(0, np.clip(
+            np.array([float(prefer_outer_j1_rad), q_home[1], q_home[2], q_home[3], q_home[4], 0.0]),
+            kin.q_lo + 0.02, kin.q_hi - 0.02,
+        ))
+    vias.append(_align_q_continuous(q_a, q_home, kin, prefer_outer_j1_rad=prefer_outer_j1_rad))
     for qv in vias:
-        qv = _align_q_continuous(q_a, qv, kin)
+        qv = _align_q_continuous(q_a, qv, kin, prefer_outer_j1_rad=prefer_outer_j1_rad)
         ok1, c1, t1 = _segment_is_safe(
             q_a, qv, T_link0, T_base, pose_map, poly_half, dog_m, dog_mp,
-            kin, com_eval, aud, min_clr_mm,
+            kin, com_eval, aud, min_clr_mm, step_rad=0.10,
         )
         if not ok1:
             continue
-        qb_al = _align_q_continuous(qv, q_b, kin)
+        qb_al = _align_q_continuous(qv, q_b, kin, prefer_outer_j1_rad=prefer_outer_j1_rad)
         ok2, c2, t2 = _segment_is_safe(
             qv, qb_al, T_link0, T_base, pose_map, poly_half, dog_m, dog_mp,
-            kin, com_eval, aud, min_clr_mm,
+            kin, com_eval, aud, min_clr_mm, step_rad=0.10,
         )
         if ok2:
             return [q_a.copy(), qv, qb_al], min(c1, c2), min(t1, t2)
+
+    # 1b. 三段紧凑收肘-外侧转腰-展臂
+    t_a = np.clip(np.array([q_a[0], q_home[1], q_home[2], q_home[3], q_home[4], 0.0]), kin.q_lo + 0.02, kin.q_hi - 0.02)
+    t_b = _align_q_continuous(t_a, np.clip(np.array([q_b[0], q_home[1], q_home[2], q_home[3], q_home[4], 0.0]), kin.q_lo + 0.02, kin.q_hi - 0.02), kin, prefer_outer_j1_rad=prefer_outer_j1_rad)
+    qb_3 = _align_q_continuous(t_b, q_b, kin, prefer_outer_j1_rad=prefer_outer_j1_rad)
+    ok_a, ca, ta_tip = _segment_is_safe(q_a, t_a, T_link0, T_base, pose_map, poly_half, dog_m, dog_mp, kin, com_eval, aud, min_clr_mm, step_rad=0.10)
+    if ok_a:
+        ok_m, cm, tm_tip = _segment_is_safe(t_a, t_b, T_link0, T_base, pose_map, poly_half, dog_m, dog_mp, kin, com_eval, aud, min_clr_mm, step_rad=0.10)
+        if ok_m:
+            ok_b, cb, tb_tip = _segment_is_safe(t_b, qb_3, T_link0, T_base, pose_map, poly_half, dog_m, dog_mp, kin, com_eval, aud, min_clr_mm, step_rad=0.10)
+            if ok_b:
+                return [q_a.copy(), t_a, t_b, qb_3], min(ca, cm, cb), min(ta_tip, tm_tip, tb_tip)
 
     # 2. 确定性 6-DoF RRT-Connect 兜底搜索（保证全量外碰 + 自碰均通过）
     rng = np.random.default_rng(2026)
@@ -458,8 +459,8 @@ def _plan_safe_joint_segment(
                 t_all = min(t_all, tk)
             return clean, c_all, t_all
 
-    # 极端兜底：经 home_q 分段返回（如果两视点皆可达且收臂合法，几乎总能在上方分支收敛）
-    return [q_a.copy(), _align_q_continuous(q_a, q_home, kin), q_b.copy()], min_clr_mm, 20.0
+    # 若全部启发式与 RRT-Connect 均无法找到 0 碰撞且 0 重心失稳的安全过渡路径，严禁伪造安全指标，明确返回失败
+    return None, -1.0, 0.0
 
 
 def _densify_joint_polyline(knots: Sequence[np.ndarray], max_step_rad: float = 0.22) -> List[List[float]]:
@@ -497,6 +498,8 @@ def plan_station_capture_viewpoints(
     torch_g: BentTorchSensorModel,
     com_eval: WholeBodyCoM,
     aud: ComponentCollisionAuditor,
+    q_next_weld_hint: Optional[Sequence[float]] = None,
+    u_outer_dog: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """为单个焊接站位规划 n 个高覆盖率、高几何特征的点云采集配准点位与无碰机械臂过渡轨迹。"""
     rc = cfg.get('registration_capture', {})
@@ -729,22 +732,71 @@ def plan_station_capture_viewpoints(
         selected.append(pick_c)
         covered_mask |= pick_c['vis_mask']
 
-    # 4. 关节空间最近邻排序（从 home_q 出发减少大摆幅运动）
-    ordered: List[Dict[str, Any]] = []
-    rem = list(selected)
-    q_cur = q_home.copy()
-    while rem:
-        best_k = min(
-            range(len(rem)),
-            key=lambda k: float(np.linalg.norm(_align_q_continuous(q_cur, rem[k]['q_rad'], kin) - q_cur)),
-        )
-        item = rem.pop(best_k)
-        item['q_rad'] = _align_q_continuous(q_cur, item['q_rad'], kin)
-        ordered.append(item)
-        q_cur = item['q_rad'].copy()
+    # 4. 关节空间最优顺次排序（兼顾从 home_q 出发短程 + 末点 CAPn 紧邻阶段三首条焊缝 WELD1，消除采后大甩臂）
+    j1_outer: Optional[float] = None
+    if u_outer_dog is not None:
+        arm_xy = np.asarray(cfg['robot']['dog_to_arm_xyz_m'][:2], dtype=np.float64)
+        j1_outer = find_outer_side_j1_rad(u_outer_dog, inv_T(T_base), T_link0, arm_xy, kin, float(q_home[0]))
 
-    # 5. 串联收臂位 -> 各采集点位的无外碰/无自碰机械臂关节过渡轨迹
+    q_weld_hint = np.asarray(q_next_weld_hint, dtype=np.float64) if q_next_weld_hint is not None else None
+    ordered: List[Dict[str, Any]] = []
+    n_sel = len(selected)
+    if 0 < n_sel <= 6:
+        # 枚举全排列（n=4 仅 24 种，耗时 < 0.3 ms），全局最优最小化 home -> CAP1..CAPn -> WELD1 总关节行程
+        best_perm_cost = 1e18
+        best_perm_qs: List[np.ndarray] = []
+        best_perm_idx: Tuple[int, ...] = tuple(range(n_sel))
+        for perm in itertools.permutations(range(n_sel)):
+            q_c = q_home.copy()
+            cost = 0.0
+            qs_tmp: List[np.ndarray] = []
+            for idx_p in perm:
+                q_al = _align_q_continuous(q_c, selected[idx_p]['q_rad'], kin, prefer_outer_j1_rad=j1_outer)
+                # J1 转动权重略高，优先减少底座大范围甩动
+                dq = q_al - q_c
+                cost += float(math.sqrt(1.6 * dq[0] * dq[0] + float(np.dot(dq[1:], dq[1:]))))
+                qs_tmp.append(q_al)
+                q_c = q_al
+            if q_weld_hint is not None:
+                q_w_al = _align_q_continuous(q_c, q_weld_hint, kin, prefer_outer_j1_rad=j1_outer)
+                dq_w = q_w_al - q_c
+                # 强化末视点 CAPn 与 WELD1 衔接权重，确保采集结束即就近顺滑切入焊接
+                cost += 1.35 * float(math.sqrt(2.0 * dq_w[0] * dq_w[0] + float(np.dot(dq_w[1:], dq_w[1:]))))
+            if cost < best_perm_cost:
+                best_perm_cost = cost
+                best_perm_idx = perm
+                best_perm_qs = qs_tmp
+        for idx_p, q_al in zip(best_perm_idx, best_perm_qs):
+            item = selected[idx_p]
+            item['q_rad'] = q_al
+            ordered.append(item)
+    else:
+        rem = list(selected)
+        last_item = None
+        if q_weld_hint is not None and len(rem) >= 2:
+            # 将与 WELD1 最近的采集点留到最后执行
+            best_end = min(
+                range(len(rem)),
+                key=lambda k: float(np.linalg.norm(_align_q_continuous(rem[k]['q_rad'], q_weld_hint, kin) - rem[k]['q_rad'])),
+            )
+            last_item = rem.pop(best_end)
+        q_cur = q_home.copy()
+        while rem:
+            best_k = min(
+                range(len(rem)),
+                key=lambda k: float(np.linalg.norm(_align_q_continuous(q_cur, rem[k]['q_rad'], kin, prefer_outer_j1_rad=j1_outer) - q_cur)),
+            )
+            item = rem.pop(best_k)
+            item['q_rad'] = _align_q_continuous(q_cur, item['q_rad'], kin, prefer_outer_j1_rad=j1_outer)
+            ordered.append(item)
+            q_cur = item['q_rad'].copy()
+        if last_item is not None:
+            last_item['q_rad'] = _align_q_continuous(q_cur, last_item['q_rad'], kin, prefer_outer_j1_rad=j1_outer)
+            ordered.append(last_item)
+
+    # 5. 串联收臂位 -> 各采集点位的无外碰/无自碰/防失稳且外侧优先的机械臂关节过渡轨迹
     trans_knots: List[np.ndarray] = [q_home.copy()]
+    connected_ordered: List[Dict[str, Any]] = []
     min_clr_all = 999.0
     min_tip_all = 90.0
     q_prev = q_home.copy()
@@ -752,15 +804,21 @@ def plan_station_capture_viewpoints(
         seg_knots, c_seg, t_seg = _plan_safe_joint_segment(
             q_prev, item['q_rad'], q_home, T_link0, T_base,
             pose_map, poly_half, dog_m, dog_mp, kin, com_eval, aud, min_clr_mm,
+            prefer_outer_j1_rad=j1_outer,
         )
+        if not seg_knots:
+            # 该采集点无法在满足 FCL 与 3D 重心稳定前提下安全到达，剔除以杜绝动画失稳或穿模
+            continue
         # 用实际对齐后的终点同步更新该视点关节角
         item['q_rad'] = seg_knots[-1].copy()
+        connected_ordered.append(item)
         trans_knots.extend(seg_knots[1:])
         min_clr_all = min(min_clr_all, item['fcl_clearance_mm'], c_seg)
         min_tip_all = min(min_tip_all, item['tip_angle_deg'], t_seg)
         q_prev = item['q_rad'].copy()
 
-    transition_traj = _densify_joint_polyline(trans_knots, max_step_rad=0.22) if ordered else []
+    ordered = connected_ordered
+    transition_traj = _densify_joint_polyline(trans_knots, max_step_rad=0.16) if ordered else []
 
     # 6. 打包序列化 CaptureViewpoint 列表（严格同时提供 workpiece_frame 主基准与 map 冗余核验位姿）
     viewpoints_out: List[Dict[str, Any]] = []

@@ -139,11 +139,12 @@ planner:
     enable_stage_b_refine: true           # 启用 Stage B 恒定方位角鹅颈稳姿 + 局部精细补全（消除拐角/U缝漏覆）
     enable_stage_b_extra_stations: true   # 残余未覆焊段在已有站位无法补全时，自动局部补增救援站位
     stance_dists_m:
-      kneel:       [0.18, 0.28, 0.44]
-      crouch_lean: [0.27, 0.42, 0.56]
-      crouch:      [0.27, 0.42, 0.56]
-      lean_fwd:    [0.27, 0.44, 0.58]
-      stand:       [0.27, 0.44, 0.58]
+      # 严格不钻入工件/障碍正下方：所有站姿按窄侧贴边（ob_hw+pad≈0.26~0.27m）与正停外退（ob_hl+pad≈0.50~0.51m）外部布站
+      kneel:       [0.28, 0.38, 0.52]
+      crouch_lean: [0.28, 0.40, 0.52]
+      crouch:      [0.28, 0.40, 0.52]
+      lean_fwd:    [0.27, 0.40, 0.52]
+      stand:       [0.27, 0.40, 0.52]
     candidate_dedup_xy_m: 0.08
     candidate_dedup_yaw_rad: 0.20
     workers: 8                            # spawn 多进程并行核数（自动裁剪至 CPU 核数）
@@ -155,11 +156,11 @@ planner:
     enable_stage_b_refine: true
     enable_stage_b_extra_stations: false
     stance_dists_m:
-      kneel:       [0.18, 0.32]
-      crouch_lean: [0.27, 0.44]
-      crouch:      [0.27, 0.44]
-      lean_fwd:    [0.28, 0.48]
-      stand:       [0.28, 0.48]
+      kneel:       [0.28, 0.52]
+      crouch_lean: [0.28, 0.52]
+      crouch:      [0.28, 0.52]
+      lean_fwd:    [0.28, 0.52]
+      stand:       [0.28, 0.52]
     candidate_dedup_xy_m: 0.10
     candidate_dedup_yaw_rad: 0.22
     workers: 8

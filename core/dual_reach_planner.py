@@ -36,6 +36,7 @@ from .kinematics_zu7 import Zu7Kinematics
 from .nav2d import dog_pose_valid, extract_env_obbs_2d, outward_dir, plan_transit_path_map, staging_pose
 from .q2b_posture import STANCE_MODES, WholeBodyCoM, make_station_transforms
 from .scan_planner import build_azimuth_process_frame, build_process_frame
+from .station_transit_planner import compute_outer_side_dir_dog
 from .torch_sensor import BentTorchSensorModel
 from .transforms import inv_T, map_xyyaw_to_wp, unit, wp_pt_to_map
 from .weld_traj_planner import plan_segment_weld_trajectory
@@ -202,17 +203,23 @@ def generate_candidate_stations(
             map_pose = (round(mx, 5), round(my, 5), round(myaw, 5))
             local_cands.append(((round(float(lx), 5), round(float(ly), 5), round(lyaw_w, 5)), map_pose, mode))
 
-    # 1. 沿旋转后工件真实四边与 45° 角位均匀采样（正停 + 狗背居中专属窄侧贴边侧停）
+    # 1. 沿旋转后工件真实四边与 45° 角位均匀采样（正停 + 窄侧贴边侧停；偏心装臂时额外覆盖反向侧停使臂侧贴近外缘）
+    off_center_arm = math.hypot(float(arm_xyz[0]), float(arm_xyz[1])) > 0.025
     for mode in stances:
-        dists = [float(v) for v in stance_dists.get(mode, [0.28, 0.48])]
+        dists = [float(v) for v in stance_dists.get(mode, [0.28, 0.52])]
         for d in dists:
             for lx in lxs:
                 # 下边 / 上边：车头垂直正对停站
                 add_local_if_ok(float(lx), -(hw + d), +0.5 * math.pi, mode)
                 add_local_if_ok(float(lx), +(hw + d), -0.5 * math.pi, mode)
-                # 下边 / 上边：狗背居中装臂专属【窄侧贴边侧停】（半宽仅 0.235 m，多 24 cm 有效臂展）
+                # 下边 / 上边：窄侧贴边侧停（半宽仅 0.235~0.245 m，不钻工件下方同时最大化有效臂展）
                 add_local_if_ok(float(lx), -(hw + d), 0.0, mode)
                 add_local_if_ok(float(lx), +(hw + d), 0.0, mode)
+                if off_center_arm:
+                    add_local_if_ok(float(lx), -(hw + d), math.pi, mode)
+                    add_local_if_ok(float(lx), +(hw + d), math.pi, mode)
+                    add_local_if_ok(float(lx), -(hw + d), -0.5 * math.pi, mode)
+                    add_local_if_ok(float(lx), +(hw + d), +0.5 * math.pi, mode)
             for ly in lys:
                 # 左边 / 右边：车头垂直正对停站
                 add_local_if_ok(-(hl + d), float(ly), 0.0, mode)
@@ -220,20 +227,25 @@ def generate_candidate_stations(
                 # 左边 / 右边：窄侧平行侧停
                 add_local_if_ok(-(hl + d), float(ly), +0.5 * math.pi, mode)
                 add_local_if_ok(+(hl + d), float(ly), +0.5 * math.pi, mode)
+                if off_center_arm:
+                    add_local_if_ok(-(hl + d), float(ly), -0.5 * math.pi, mode)
+                    add_local_if_ok(+(hl + d), float(ly), -0.5 * math.pi, mode)
+                    add_local_if_ok(-(hl + d), float(ly), math.pi, mode)
+                    add_local_if_ok(+(hl + d), float(ly), 0.0, mode)
             # 四个角位 45° 斜向站位
             for sx, sy in ((-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)):
                 clx = sx * (hl + d * 0.78)
                 cly = sy * (hw + d * 0.78)
                 add_local_if_ok(clx, cly, math.atan2(-sy, -sx), mode)
 
-    # 2. 焊缝定向对准加密候选：针对每条外露焊缝中点（长缝额外补 1/4 与 3/4 点）沿最近边精准布站
+    # 2. 焊缝定向对准加密候选：针对每条外露焊缝中点（长缝额外补 1/4 与 3/4 点）沿最近边外侧精准布站
     if pcfg.get('seam_targeted_candidates', True) and seams:
         target_stance_dists: List[Tuple[str, List[float]]] = []
         if 'kneel' in stances:
-            target_stance_dists.append(('kneel', [0.16, 0.24, 0.34]))
+            target_stance_dists.append(('kneel', [0.28, 0.36, 0.52]))
         for alt_st in ('crouch_lean', 'crouch', 'lean_fwd', 'stand'):
             if alt_st in stances:
-                target_stance_dists.append((alt_st, [0.27, 0.36]))
+                target_stance_dists.append((alt_st, [0.28, 0.38, 0.52]))
                 break
 
         for seam in seams:
@@ -268,15 +280,23 @@ def generate_candidate_stations(
                             if edge_name == 'bottom':
                                 add_local_if_ok(tx, -(hw + d), +0.5 * math.pi, mode)
                                 add_local_if_ok(tx, -(hw + d), 0.0, mode)
+                                if off_center_arm:
+                                    add_local_if_ok(tx, -(hw + d), math.pi, mode)
                             elif edge_name == 'top':
                                 add_local_if_ok(tx, +(hw + d), -0.5 * math.pi, mode)
                                 add_local_if_ok(tx, +(hw + d), 0.0, mode)
+                                if off_center_arm:
+                                    add_local_if_ok(tx, +(hw + d), math.pi, mode)
                             elif edge_name == 'left':
                                 add_local_if_ok(-(hl + d), ty, 0.0, mode)
                                 add_local_if_ok(-(hl + d), ty, +0.5 * math.pi, mode)
+                                if off_center_arm:
+                                    add_local_if_ok(-(hl + d), ty, -0.5 * math.pi, mode)
                             else:
                                 add_local_if_ok(+(hl + d), ty, math.pi, mode)
                                 add_local_if_ok(+(hl + d), ty, +0.5 * math.pi, mode)
+                                if off_center_arm:
+                                    add_local_if_ok(+(hl + d), ty, -0.5 * math.pi, mode)
 
     # 在工件 OBB 局部系中按 (lx, ly, lyaw) 去重，保证任意旋转角度下候选站位池严格刚体同构
     dedup_xy = float(pcfg.get('candidate_dedup_xy_m', 0.07))
@@ -827,12 +847,13 @@ def _generate_rescue_candidates_for_seams(
     def _wrap_pi(ang: float) -> float:
         return float((ang + math.pi) % (2.0 * math.pi) - math.pi)
 
+    off_center_arm = math.hypot(float(arm_xyz[0]), float(arm_xyz[1])) > 0.025
     stance_dists: List[Tuple[str, List[float]]] = []
     if 'kneel' in stances:
-        stance_dists.append(('kneel', [0.16, 0.24, 0.34, 0.46]))
+        stance_dists.append(('kneel', [0.28, 0.36, 0.52]))
     for alt_s in ('crouch_lean', 'crouch', 'lean_fwd', 'stand'):
         if alt_s in stances:
-            stance_dists.append((alt_s, [0.27, 0.38]))
+            stance_dists.append((alt_s, [0.28, 0.38, 0.52]))
             break
 
     local_cands: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], str]] = []
@@ -872,18 +893,26 @@ def _generate_rescue_candidates_for_seams(
                                 lx = max(-hl - 0.12, min(hl + 0.12, tx + shift))
                                 add_loc(lx, -(hw + d), +0.5 * math.pi, mode)
                                 add_loc(lx, -(hw + d), 0.0, mode)
+                                if off_center_arm:
+                                    add_loc(lx, -(hw + d), math.pi, mode)
                             elif edge_name == 'top':
                                 lx = max(-hl - 0.12, min(hl + 0.12, tx + shift))
                                 add_loc(lx, +(hw + d), -0.5 * math.pi, mode)
                                 add_loc(lx, +(hw + d), 0.0, mode)
+                                if off_center_arm:
+                                    add_loc(lx, +(hw + d), math.pi, mode)
                             elif edge_name == 'left':
                                 ly = max(-hw - 0.12, min(hw + 0.12, ty + shift))
                                 add_loc(-(hl + d), ly, 0.0, mode)
                                 add_loc(-(hl + d), ly, +0.5 * math.pi, mode)
+                                if off_center_arm:
+                                    add_loc(-(hl + d), ly, -0.5 * math.pi, mode)
                             else:
                                 ly = max(-hw - 0.12, min(hw + 0.12, ty + shift))
                                 add_loc(+(hl + d), ly, math.pi, mode)
                                 add_loc(+(hl + d), ly, +0.5 * math.pi, mode)
+                                if off_center_arm:
+                                    add_loc(+(hl + d), ly, -0.5 * math.pi, mode)
 
     # 在工件 OBB 局部系严格旋转不变去重
     kept_local: List[Tuple[Tuple[float, float, float], str]] = []
@@ -893,7 +922,7 @@ def _generate_rescue_candidates_for_seams(
             continue
         kept_local.append((lp, m))
         uniq_map.append((mp_pose, m))
-    return uniq_map[:64]
+    return uniq_map[:32]
 
 
 def _eval_candidate_station(cand: Tuple[Tuple[float, float, float], str]) -> Optional[Dict[str, Any]]:
@@ -1396,9 +1425,10 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
         used_cand_idxs: set = set()
         selected_stations: List[Dict[str, Any]] = []
 
-        # 贪心集合覆盖选站 + 阶段三精确焊接轨迹 + 阶段二每站 n 个高特征采集点位闭环
+        # 贪心集合覆盖选站 + 惰性实测重排（剔除零退刀死锁焊段后若弱于次优站则自动让位）+ 阶段二采集 + 阶段三焊轨
         while True:
             best_choice = None
+            second_best_score = -1e18
             for ci, cand in enumerate(valid_cands):
                 if ci in used_cand_idxs:
                     continue
@@ -1431,14 +1461,27 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
                 if gain_pts == 0:
                     continue
                 st_bonus = float(stance_bonus_map.get(cand['stance'], 0.0))
-                score = gain_pts * 10.0 + gain_len * 20.0 + prio_bonus + st_bonus * 5.0
+                arm_side_bonus = 0.0
+                arm_r_xy = math.hypot(float(arm_xyz[0]), float(arm_xyz[1]))
+                if arm_r_xy > 0.025:
+                    # 偏心装臂时：优先机械臂基座所在外缘贴近工件侧，避免跨狗背远探
+                    dyaw_c = float(cand['pose_map'][2])
+                    ax_w = math.cos(dyaw_c) * float(arm_xyz[0]) - math.sin(dyaw_c) * float(arm_xyz[1])
+                    ay_w = math.sin(dyaw_c) * float(arm_xyz[0]) + math.cos(dyaw_c) * float(arm_xyz[1])
+                    u_to_wp = -outward_dir(cand['pose_map'], [we['wp_obb']])
+                    arm_side_bonus = 1.2 * float((ax_w * u_to_wp[0] + ay_w * u_to_wp[1]) / arm_r_xy)
+                score = gain_pts * 10.0 + gain_len * 20.0 + prio_bonus + st_bonus * 5.0 + arm_side_bonus
                 if best_choice is None or score > best_choice[0]:
-                    best_choice = (score, ci, cand, trimmed_runs)
+                    if best_choice is not None:
+                        second_best_score = max(second_best_score, best_choice[0])
+                    best_choice = (score, ci, cand, trimmed_runs, st_bonus, arm_side_bonus)
+                else:
+                    second_best_score = max(second_best_score, score)
 
             if best_choice is None:
                 break
 
-            _, ci, cand, trimmed_runs = best_choice
+            _, ci, cand, trimmed_runs, st_bonus, arm_side_bonus = best_choice
             used_cand_idxs.add(ci)
 
             pose_map = cand['pose_map']
@@ -1448,10 +1491,14 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
             )
             dog_m, dog_mp = com_eval.precompute_dog(T_base, legs)
 
-            # 1. 阶段三：为本站全部负责焊段生成 100% 精确 FCL 复核通过的等弧长焊接轨迹
+            # 1. 阶段三：为本站全部负责焊段生成 100% 精确 FCL 复核通过（且含 >=15mm 真实退刀空间）的等弧长焊接轨迹
             verified_weld_tasks = []
             station_seam_pts: List[np.ndarray] = []
             pending_updates: List[Tuple[int, List[int]]] = []
+            failed_run_ids = set()
+            real_gain_pts = 0
+            real_gain_len = 0.0
+            real_prio_bonus = 0.0
             for run, sub_idxl, new_pts, ov_len, is_split in trimmed_runs:
                 si = run['seam_idx']
                 seam = seams[si]
@@ -1474,8 +1521,12 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
                     if w_ok and weld_res is not None:
                         break
                 if not w_ok or weld_res is None:
+                    failed_run_ids.add(id(run))
                     continue
 
+                real_gain_pts += len(new_pts)
+                real_gain_len += indices_length(seam['P_map'], sub_idxl)
+                real_prio_bonus += 1.0 / (1.0 + 0.05 * seam['weld_order'])
                 station_seam_pts.append(seam['P_map'][sub_idxl])
                 pending_updates.append((si, sub_idxl))
                 verified_weld_tasks.append({
@@ -1510,16 +1561,34 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
             if not verified_weld_tasks:
                 continue
 
-            # 2. 阶段二：在本站规划 n 个高覆盖率、高几何特征点云采集配准点位与无碰过渡轨迹
+            # 惰性实测重排：若因无法安全进退枪剔除了部分焊段且实测得分已低于次优站，退回池中并优先评估宽裕站位
+            if failed_run_ids and not cand.get('_lazy_checked', False):
+                real_score = real_gain_pts * 10.0 + real_gain_len * 20.0 + real_prio_bonus + st_bonus * 5.0 + arm_side_bonus
+                if real_score + 1e-6 < second_best_score:
+                    cand['runs'] = [r for r in cand['runs'] if id(r) not in failed_run_ids]
+                    cand['_lazy_checked'] = True
+                    used_cand_idxs.discard(ci)
+                    continue
+
+            # 2. 阶段二：先按工艺焊序预排序，使末采集点 CAPn 紧邻首条焊缝 WELD1，同时传入外侧移动方向
+            verified_weld_tasks.sort(key=lambda t: (t['weld_order'], t['seam_id'], t['segment_index']))
+            q_first_weld = verified_weld_tasks[0]['approach_pose']['q_rad']
+            u_outer = compute_outer_side_dir_dog(pose_map, we['wp_obb'], arm_xyz)
             st_seam_pts_arr = np.vstack(station_seam_pts) if station_seam_pts else np.zeros((0, 3), dtype=np.float64)
             tmp_prefix = f'{wid}-S{len(selected_stations) + 1}'
             capture_plan = plan_station_capture_viewpoints(
                 tmp_prefix, pose_map, T_base, T_link0, T_l0_inv, T_wp_map,
                 poly, dog_m, dog_mp, st_seam_pts_arr, surface_features,
                 cfg, kin, torch_g, com_eval, aud,
+                q_next_weld_hint=q_first_weld,
+                u_outer_dog=u_outer,
             )
-            if capture_plan['planned_n'] < 1:
-                # 无法在相机可视范围内获得至少 1 个无碰采集点位时放弃该站位
+            if (
+                capture_plan['planned_n'] < 1
+                or capture_plan['min_fcl_clearance_mm'] < float(cfg['collision']['min_fcl_clearance_mm'])
+                or capture_plan['min_tip_angle_deg'] < com_eval.work_min_tip
+            ):
+                # 无法在相机可视范围内获得至少 1 个无碰且重心稳定的采集点位时放弃该站位
                 continue
 
             # 正式确认覆盖更新（阶段二采集 + 阶段三焊接均已 100% 复核通过）
@@ -1626,14 +1695,23 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
                 mode_m = st_obj['stance']
                 T_b, T_l0, T_l0i, _, _, lgs, pl = make_station_transforms(pose_m, mode_m, arm_xyz, arm_rpy, base_off)
                 dm, dp = com_eval.precompute_dog(T_b, lgs)
+                st_obj['weld_tasks'].sort(key=lambda t: (t['weld_order'], t['seam_id'], t['segment_index']))
                 all_pts = [seams[t['seam_idx']]['P_map'][t['covered_pt_indices']] for t in st_obj['weld_tasks'] if 'seam_idx' in t]
                 if all_pts:
+                    q_first_w = st_obj['weld_tasks'][0]['approach_pose']['q_rad'] if st_obj['weld_tasks'] else None
+                    u_out_m = compute_outer_side_dir_dog(pose_m, we['wp_obb'], arm_xyz)
                     cap_new = plan_station_capture_viewpoints(
                         f'{wid}-S{st_idx + 1}', pose_m, T_b, T_l0, T_l0i, T_wp_map,
                         pl, dm, dp, np.vstack(all_pts), surface_features,
                         cfg, kin, torch_g, com_eval, aud,
+                        q_next_weld_hint=q_first_w,
+                        u_outer_dog=u_out_m,
                     )
-                    if cap_new['planned_n'] >= 1:
+                    if (
+                        cap_new['planned_n'] >= 1
+                        and cap_new['min_fcl_clearance_mm'] >= min_clr_mm
+                        and cap_new['min_tip_angle_deg'] >= com_eval.work_min_tip
+                    ):
                         st_obj['capture_plan'] = cap_new
                 cap_cur = st_obj['capture_plan']
                 w_tasks = st_obj['weld_tasks']
@@ -1860,12 +1938,20 @@ class DualReachabilityPlanner(WeldTrajectorySolverSlot):
                         v_tasks.append(_make_weld_task_dict(si, sub_idxl, ov_len, is_split, wres))
                     if not v_tasks:
                         continue
+                    v_tasks.sort(key=lambda t: (t['weld_order'], t['seam_id'], t['segment_index']))
+                    u_out_r = compute_outer_side_dir_dog(pose_map, we['wp_obb'], arm_xyz)
                     cap_p = plan_station_capture_viewpoints(
                         f'{wid}-S{len(selected_stations) + 1}', pose_map, T_b, T_l0, T_l0i, T_wp_map,
                         pl, dm, dp, np.vstack(st_pts), surface_features,
                         cfg, kin, torch_g, com_eval, aud,
+                        q_next_weld_hint=v_tasks[0]['approach_pose']['q_rad'],
+                        u_outer_dog=u_out_r,
                     )
-                    if cap_p['planned_n'] < 1:
+                    if (
+                        cap_p['planned_n'] < 1
+                        or cap_p['min_fcl_clearance_mm'] < min_clr_mm
+                        or cap_p['min_tip_angle_deg'] < com_eval.work_min_tip
+                    ):
                         continue
                     for (si, sub_idxl), wt in zip(pend, v_tasks):
                         seg_counter_by_seam[si] += 1

@@ -152,8 +152,13 @@ class WorkspaceAssetsPanel(QWidget):
         self.tbl_wps.setSelectionBehavior(QTableWidget.SelectRows)
         self.tbl_wps.setSelectionMode(QTableWidget.SingleSelection)
         self.tbl_wps.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_wps.setAlternatingRowColors(True)
+        self.tbl_wps.setMouseTracking(True)
+        self.tbl_wps.viewport().setMouseTracking(True)
+        self.tbl_wps.setCursor(Qt.PointingHandCursor)
         self.tbl_wps.verticalHeader().setVisible(False)
-        self.tbl_wps.setMaximumHeight(115)
+        self.tbl_wps.verticalHeader().setDefaultSectionSize(28)
+        self.tbl_wps.setMaximumHeight(125)
         wh = self.tbl_wps.horizontalHeader()
         wh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         wh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -161,6 +166,14 @@ class WorkspaceAssetsPanel(QWidget):
         wh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         wh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         wp_l.addWidget(self.tbl_wps)
+
+        # 当前选中工件状态反馈条
+        self.lbl_sel_wp_banner = QLabel('当前编辑工件：—')
+        self.lbl_sel_wp_banner.setStyleSheet(
+            'padding: 4px 8px; border-radius: 4px; background-color: #172554; '
+            'border: 1px solid #38bdf8; color: #e0f2fe; font-weight: 700; font-size: 11px;'
+        )
+        wp_l.addWidget(self.lbl_sel_wp_banner)
 
         wp_ord_btns = QHBoxLayout()
         self.btn_wp_up = QPushButton('多工件顺序：上移 ↑')
@@ -213,8 +226,13 @@ class WorkspaceAssetsPanel(QWidget):
         self.tbl_envs.setSelectionBehavior(QTableWidget.SelectRows)
         self.tbl_envs.setSelectionMode(QTableWidget.SingleSelection)
         self.tbl_envs.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_envs.setAlternatingRowColors(True)
+        self.tbl_envs.setMouseTracking(True)
+        self.tbl_envs.viewport().setMouseTracking(True)
+        self.tbl_envs.setCursor(Qt.PointingHandCursor)
         self.tbl_envs.verticalHeader().setVisible(False)
-        self.tbl_envs.setMaximumHeight(110)
+        self.tbl_envs.verticalHeader().setDefaultSectionSize(28)
+        self.tbl_envs.setMaximumHeight(115)
         eh = self.tbl_envs.horizontalHeader()
         eh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         eh.setSectionResizeMode(1, QHeaderView.Stretch)
@@ -518,6 +536,10 @@ class WorkspaceAssetsPanel(QWidget):
         if not w:
             return
         self._loading = True
+        ord_idx = (self._wp_order.index(wid) + 1) if wid in self._wp_order else 1
+        self.lbl_sel_wp_banner.setText(
+            f"✓ 当前编辑工件：#{ord_idx} {wid} — {w.get('label', wid)}（{'已启用' if w.get('enabled', True) else '已禁用'}）"
+        )
         xyz = w.get('xyz_m', [0.0, 0.0, 0.45])
         rpy = w.get('rpy_deg', [0.0, 0.0, 0.0])
         self.sp_wp_x.setValue(float(xyz[0]))

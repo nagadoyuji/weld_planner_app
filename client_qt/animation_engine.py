@@ -28,6 +28,7 @@ from core.q2b_posture import (
     interpolate_stance_pose,
     make_stance_state,
 )
+from core.station_transit_planner import unwrap_joint_vec_to_ref
 from core.torch_sensor import BentTorchSensorModel
 from core.transforms import T_to_pose6d_dict, make_T, rpy_to_rot, smoothstep, wrap_pi
 from shared.mission_models import MissionPlan, SeamScanTask, StationCapturePlan, WeldStation, WeldTask
@@ -107,12 +108,34 @@ class MissionAnimationBuilder:
             self.obs_boxes.append(obb)
         self.obs_boxes.extend(extract_env_obbs_2d(cfg))
 
-    def _path_self_collision_free(self, qs: Sequence[np.ndarray], min_clr_mm: float = 4.0) -> bool:
-        """检查离散关节路径的每一个点是否均满足无内部自碰撞（焊枪/相机 ↔ 机械臂连杆）。"""
+    def _path_self_collision_free(
+        self,
+        qs: Sequence[np.ndarray],
+        min_clr_mm: float = 4.0,
+        dog6: Optional[np.ndarray] = None,
+        legs: Optional[Dict[str, float]] = None,
+        poly: Optional[Tuple[float, float]] = None,
+    ) -> bool:
+        """检查离散关节路径的每一个点是否均满足无内部自碰撞（以及可选的 84.6 kg 整机 3D 重心稳定）。"""
+        dm, dp, T_link0, pose_xyyaw = None, None, None, None
+        if dog6 is not None and legs is not None and poly is not None:
+            x, y, z, yaw, pitch, roll = [float(v) for v in dog6]
+            T_base = make_T(rpy_to_rot(roll, pitch, yaw), [x, y, z])
+            T_link0 = T_base @ self.T_mount
+            dm, dp = self.com_eval.precompute_dog(T_base, legs)
+            pose_xyyaw = (x, y, yaw)
+
         for q in qs:
             hit, _, _ = self.self_checker.check_q(q, min_clr_mm=min_clr_mm, is_scan=True, early_stop=True)
             if hit:
                 return False
+            if T_link0 is not None and dm is not None and dp is not None and pose_xyyaw is not None and poly is not None:
+                com_r = self.com_eval.evaluate(
+                    self.com_eval.compute_com(dm, dp, T_link0, self.kin.fk_links(q)),
+                    pose_xyyaw, poly, phase='work',
+                )
+                if not com_r['ok']:
+                    return False
         return True
 
     def _sample_polyline_q(self, waypoints: Sequence[np.ndarray], n_total: int) -> List[np.ndarray]:
@@ -129,19 +152,32 @@ class MissionAnimationBuilder:
                 out.append(qa + (qb - qa) * smoothstep(k / float(cnt)))
         return out
 
-    def _edge_self_collision_free(self, qa: np.ndarray, qb: np.ndarray, min_clr_mm: float = 4.0, max_step: float = 0.12) -> bool:
-        """以 <= max_step (rad) 细密步距检验关节直线段 [qa, qb] 全程无内部自碰撞。"""
+    def _edge_self_collision_free(
+        self,
+        qa: np.ndarray,
+        qb: np.ndarray,
+        min_clr_mm: float = 4.0,
+        max_step: float = 0.12,
+        dog6: Optional[np.ndarray] = None,
+        legs: Optional[Dict[str, float]] = None,
+        poly: Optional[Tuple[float, float]] = None,
+    ) -> bool:
+        """以 <= max_step (rad) 细密步距检验关节直线段 [qa, qb] 全程无内部自碰撞及 3D 重心稳定。"""
         dist = float(np.max(np.abs(qb - qa)))
         n_sub = max(2, int(math.ceil(dist / max_step)))
-        for k in range(1, n_sub + 1):
-            q = qa + (qb - qa) * (k / float(n_sub))
-            hit, _, _ = self.self_checker.check_q(q, min_clr_mm=min_clr_mm, is_scan=True, early_stop=True)
-            if hit:
-                return False
-        return True
+        pts = [qa + (qb - qa) * (k / float(n_sub)) for k in range(1, n_sub + 1)]
+        return self._path_self_collision_free(pts, min_clr_mm=min_clr_mm, dog6=dog6, legs=legs, poly=poly)
 
-    def _rrt_connect_self_free(self, qa: np.ndarray, qb: np.ndarray, min_clr_mm: float = 4.0) -> Optional[List[np.ndarray]]:
-        """轻量确定性 6-DoF 关节空间 RRT-Connect（仅在启发式过渡存在自碰时触发）。"""
+    def _rrt_connect_self_free(
+        self,
+        qa: np.ndarray,
+        qb: np.ndarray,
+        min_clr_mm: float = 4.0,
+        dog6: Optional[np.ndarray] = None,
+        legs: Optional[Dict[str, float]] = None,
+        poly: Optional[Tuple[float, float]] = None,
+    ) -> Optional[List[np.ndarray]]:
+        """轻量确定性 6-DoF 关节空间 RRT-Connect（同时满足无自碰与 3D 重心稳定，仅在回退时触发）。"""
         rng = np.random.default_rng(42)
         lo = self.kin.q_lo_hard + 0.02
         hi = self.kin.q_hi_hard - 0.02
@@ -165,7 +201,7 @@ class MissionAnimationBuilder:
                 return 'reached', ni
             q_new = target.copy() if d <= step else (q_near + diff * (step / d))
             q_new = np.clip(q_new, lo, hi)
-            if not self._edge_self_collision_free(q_near, q_new, min_clr_mm=eff_clr):
+            if not self._edge_self_collision_free(q_near, q_new, min_clr_mm=eff_clr, dog6=dog6, legs=legs, poly=poly):
                 return 'trapped', ni
             tree.append((q_new, ni))
             return ('reached' if d <= step else 'advanced'), len(tree) - 1
@@ -186,13 +222,13 @@ class MissionAnimationBuilder:
             path.reverse()
             return path
 
-        q_open = np.radians([0.0, 90.0, -70.0, 90.0, 90.0, 0.0])
+        q_open = np.radians([0.0, 118.0, -120.0, 92.0, 90.0, 0.0])
         box_lo = np.maximum(lo, np.minimum(np.minimum(qa, qb), q_open) - 1.2)
         box_hi = np.minimum(hi, np.maximum(np.maximum(qa, qb), q_open) + 1.2)
 
         swapped = False
-        for it in range(500):
-            if it % 7 == 0:
+        for it in range(350):
+            if it % 6 == 0:
                 q_rand = q_open.copy()
                 q_rand[0] = float(0.5 * (qa[0] + qb[0]))
             elif it % 2 == 0:
@@ -215,7 +251,7 @@ class MissionAnimationBuilder:
                             break
                         i = int(rng.integers(0, len(cur) - 2))
                         j = int(rng.integers(i + 2, len(cur)))
-                        if self._edge_self_collision_free(cur[i], cur[j], min_clr_mm=eff_clr):
+                        if self._edge_self_collision_free(cur[i], cur[j], min_clr_mm=eff_clr, dog6=dog6, legs=legs, poly=poly):
                             cur = cur[:i + 1] + cur[j:]
                     return cur
             swapped = not swapped
@@ -227,13 +263,17 @@ class MissionAnimationBuilder:
         qb: np.ndarray,
         n_steps: int,
         mode: str = 'direct',
+        dog6: Optional[np.ndarray] = None,
+        legs: Optional[Dict[str, float]] = None,
+        poly: Optional[Tuple[float, float]] = None,
     ) -> List[np.ndarray]:
-        """构造从 qa 到 qb 的无内部自碰撞平滑关节过渡路径。
+        """构造从 qa 到 qb 的无内部自碰撞且整机 3D 重心稳定的平滑关节过渡路径（用于无规划过渡轨迹时的回退）。
 
         分层策略：
-          1. 优先直接/安全展收臂插值（最快最顺滑）；
-          2. 启发式安全中继（安全手腕展开态 / home_q 中转）；
-          3. 确定性 6-DoF 关节空间 RRT-Connect + 拉直平滑（保证任意合法起止点 100% 零自碰）。
+          1. 优先直接/安全展收臂插值（同时校验自碰与 3D 重心稳定）；
+          2. 紧凑收肘中转（原位收肘 -> 紧凑转腰 -> 目标展臂 / home_q 中转）；
+          3. 手腕/肘部展开安全中继；
+          4. 确定性 6-DoF 关节空间 RRT-Connect + 拉直平滑。
         """
         if mode == 'unfold':
             cand_direct = [self._safe_interp_arm(qa, qb, k / float(n_steps), unfold=True) for k in range(1, n_steps + 1)]
@@ -242,11 +282,26 @@ class MissionAnimationBuilder:
         else:
             cand_direct = [qa + (qb - qa) * smoothstep(k / float(n_steps)) for k in range(1, n_steps + 1)]
 
-        if self._path_self_collision_free(cand_direct):
+        if self._path_self_collision_free(cand_direct, dog6=dog6, legs=legs, poly=poly):
             return cand_direct
 
+        # 启发式 0（最稳）：紧凑收肘中转（彻底避免伸直大臂横甩引发重心失稳）
+        q_tuck_a = np.array([qa[0], self.home_q[1], self.home_q[2], self.home_q[3], self.home_q[4], 0.0], dtype=np.float64)
+        q_tuck_b = np.array([qb[0], self.home_q[1], self.home_q[2], self.home_q[3], self.home_q[4], 0.0], dtype=np.float64)
+        q_tuck_m = np.array([0.5 * (qa[0] + qb[0]), self.home_q[1], self.home_q[2], self.home_q[3], self.home_q[4], 0.0], dtype=np.float64)
+        q_home_al = unwrap_joint_vec_to_ref(qa, self.home_q, self.kin)
+        for wps in (
+            [qa, q_tuck_m, qb],
+            [qa, q_tuck_a, q_tuck_b, qb],
+            [qa, q_home_al, qb],
+            [qa, q_tuck_a, q_home_al, q_tuck_b, qb],
+        ):
+            cand = self._sample_polyline_q(wps, max(n_steps, 18))
+            if self._path_self_collision_free(cand, dog6=dog6, legs=legs, poly=poly):
+                return cand
+
         # 启发式 1：分步手腕/肘部展开安全中继（先展肘或先摆手腕避开 Link_3/Link_4）
-        q_hub = np.array([0.5 * (qa[0] + qb[0]), math.radians(90.0), math.radians(-65.0), math.radians(90.0), math.radians(90.0), 0.0])
+        q_hub = np.array([0.5 * (qa[0] + qb[0]), math.radians(108.0), math.radians(-110.0), math.radians(94.0), math.radians(90.0), 0.0])
         for j5_safe in (math.radians(90.0), math.radians(-90.0)):
             q_open_a = qa.copy(); q_open_a[4] = j5_safe; q_open_a[5] = 0.0
             q_open_b = qb.copy(); q_open_b[4] = j5_safe; q_open_b[5] = 0.0
@@ -258,34 +313,33 @@ class MissionAnimationBuilder:
                 [qa, q_open_a, q_j6_b, qb],
                 [qa, q_hub, qb],
                 [qa, q_open_a, q_hub, q_open_b, qb],
-                [qa, q_open_a, self.home_q, q_open_b, qb],
+                [qa, q_open_a, q_home_al, q_open_b, qb],
             ):
                 cand = self._sample_polyline_q(wps, max(n_steps, 20))
-                if self._path_self_collision_free(cand):
+                if self._path_self_collision_free(cand, dog6=dog6, legs=legs, poly=poly):
                     return cand
 
-        # 启发式 2：经由 home_q 折叠中转
+        # 启发式 2：经由对齐后的 home_q 折叠中转
         if mode == 'direct':
-            p1 = [self._safe_interp_arm(qa, self.home_q, k / 10.0, unfold=False) for k in range(1, 11)]
-            p2 = [self._safe_interp_arm(self.home_q, qb, k / 12.0, unfold=True) for k in range(1, 13)]
+            p1 = [self._safe_interp_arm(qa, q_home_al, k / 10.0, unfold=False) for k in range(1, 11)]
+            p2 = [self._safe_interp_arm(q_home_al, qb, k / 12.0, unfold=True) for k in range(1, 13)]
             cand_home = p1 + p2
-            if self._path_self_collision_free(cand_home):
+            if self._path_self_collision_free(cand_home, dog6=dog6, legs=legs, poly=poly):
                 return cand_home
 
         # 完备回退 3：确定性 6-DoF 关节空间 RRT-Connect + 拉直平滑
-        rrt_wps = self._rrt_connect_self_free(qa, qb, min_clr_mm=4.0)
+        rrt_wps = self._rrt_connect_self_free(qa, qb, min_clr_mm=4.0, dog6=dog6, legs=legs, poly=poly)
         if rrt_wps is not None:
             cand_rrt = self._sample_polyline_q(rrt_wps, max(n_steps, 18))
-            if self._path_self_collision_free(cand_rrt):
+            if self._path_self_collision_free(cand_rrt, dog6=dog6, legs=legs, poly=poly):
                 return cand_rrt
-            # 若 smoothstep 采样略偏，按稠密步长逐段线性重采样确保逐帧无碰
             dense: List[np.ndarray] = []
             for si in range(len(rrt_wps) - 1):
                 pa, pb = rrt_wps[si], rrt_wps[si + 1]
-                ns = max(3, int(math.ceil(float(np.max(np.abs(pb - pa))) / 0.12)))
+                ns = max(3, int(math.ceil(float(np.max(np.abs(pb - pa))) / 0.10)))
                 for k in range(1, ns + 1):
                     dense.append(pa + (pb - pa) * (k / float(ns)))
-            if dense and self._path_self_collision_free(dense):
+            if dense and self._path_self_collision_free(dense, dog6=dog6, legs=legs, poly=poly):
                 return dense
 
         return cand_direct
@@ -531,10 +585,10 @@ class MissionAnimationBuilder:
                         break
             if hit_idx > cursor:
                 raw_seg = [q_cur.copy()] + [traj_pts[k].copy() for k in range(cursor + 1, hit_idx + 1)]
-                # 对齐末端 J6 并校验每步零内部自碰
+                # 对齐末端 J6 并校验每步零内部自碰与整机 3D 重心稳定
                 for k in range(1, len(raw_seg)):
                     raw_seg[k][5] = self._align_j6_no_wall(float(raw_seg[k - 1][5]), float(raw_seg[k][5]))
-                if self._path_self_collision_free(raw_seg):
+                if self._path_self_collision_free(raw_seg, dog6=dog6, legs=legs, poly=poly):
                     seg_qs = raw_seg[1:]
                 cursor = hit_idx
 
@@ -542,6 +596,7 @@ class MissionAnimationBuilder:
                 from_home = (vi == 0 and float(np.linalg.norm(q_cur[:5] - self.home_q[:5])) < 0.05)
                 seg_qs = self._build_safe_arm_transition(
                     q_cur, q_vp, 14 if from_home else 10, mode='unfold' if from_home else 'direct',
+                    dog6=dog6, legs=legs, poly=poly,
                 )
 
             for q_k in seg_qs:
@@ -562,6 +617,21 @@ class MissionAnimationBuilder:
 
         return q_cur
 
+    @staticmethod
+    def _expand_verified_transit_qs(waypoints_q: Sequence[Sequence[float]], max_step: float = 0.11) -> List[np.ndarray]:
+        """将规划器验证通过的空程过渡路点按线性细步展开为播放帧序列（严格停留在已验折线上，不偏离安全走廊）。"""
+        arr = [np.asarray(q, dtype=np.float64) for q in waypoints_q]
+        if len(arr) < 2:
+            return arr
+        out: List[np.ndarray] = []
+        for k in range(len(arr) - 1):
+            qa, qb = arr[k], arr[k + 1]
+            d = float(np.max(np.abs(qb - qa)))
+            n_sub = max(1, int(math.ceil(d / max_step)))
+            for s in range(1, n_sub + 1):
+                out.append(qa + (qb - qa) * (s / float(n_sub)))
+        return out
+
     def _append_weld_task_frames(
         self,
         frames: List[FrameState],
@@ -574,21 +644,47 @@ class MissionAnimationBuilder:
         completed_seams: List[str],
         include_return_home: bool = False,
     ) -> np.ndarray:
-        """阶段三：追加单条焊缝的 approach -> weld_start -> 等弧长焊接轨迹 -> weld_end -> retract 帧序列。"""
+        """阶段三：追加单条焊缝的【空程过渡 -> approach -> weld_start -> 等弧长施焊 -> weld_end -> retract -> 归位】帧序列。"""
         q_app = np.asarray(task.approach_pose.q_rad, dtype=np.float64)
         q_start = np.asarray(task.weld_start.q_rad, dtype=np.float64)
         q_end = np.asarray(task.weld_end.q_rad, dtype=np.float64)
         q_ret = np.asarray(task.retract_pose.q_rad, dtype=np.float64)
-
-        j6_aligned = self._align_j6_no_wall(float(q_cur[5]), float(q_app[5]))
-        j6_shift = j6_aligned - float(q_app[5])
-        if abs(j6_shift) > 1e-4:
-            q_app = q_app.copy(); q_app[5] += j6_shift
-            q_start = q_start.copy(); q_start[5] += j6_shift
-            q_end = q_end.copy(); q_end[5] += j6_shift
-            q_ret = q_ret.copy(); q_ret[5] += j6_shift
-
         wps = task.weld_trajectory.waypoints
+
+        # 检查是否可直接回放后端 100% 精确验证的空程过渡轨迹（全流程回放无缝命中）
+        tr = task.transit_from_prev
+        use_planned_transit = (
+            tr is not None
+            and len(tr.waypoints_q_rad) >= 2
+            and float(np.max(np.abs(np.asarray(tr.waypoints_q_rad[0], dtype=np.float64) - q_cur))) < 0.08
+            and float(np.max(np.abs(np.asarray(tr.waypoints_q_rad[-1], dtype=np.float64) - q_app))) < 0.08
+        )
+
+        # 回退场景（如单缝跳选预览或旧版缓存方案）：整段同步按 2π 周期就近对齐 J1/J5/J6 消除 360° 甩臂
+        shifts = np.zeros(6, dtype=np.float64)
+        if not use_planned_transit:
+            all_q_list = [q_app, q_start, q_end, q_ret] + [np.asarray(w.q_rad, dtype=np.float64) for w in wps]
+            q_mat = np.vstack(all_q_list)
+            for j in (0, 4, 5):
+                j_min, j_max = float(np.min(q_mat[:, j])), float(np.max(q_mat[:, j]))
+                cands = []
+                for k in (-2, -1, 0, 1, 2):
+                    delta = k * 2.0 * math.pi
+                    if (j_min + delta) >= self.kin.q_lo[j] - 1e-5 and (j_max + delta) <= self.kin.q_hi[j] + 1e-5:
+                        if j == 5:
+                            v_al = self._align_j6_no_wall(float(q_cur[5]), float(q_app[5]) + delta)
+                            if abs(v_al - (float(q_app[5]) + delta)) > 0.1:
+                                continue
+                        cands.append(k)
+                if cands:
+                    best_k = min(cands, key=lambda k: abs((float(q_app[j]) + k * 2.0 * math.pi) - float(q_cur[j])))
+                    shifts[j] = best_k * 2.0 * math.pi
+            if float(np.max(np.abs(shifts))) > 1e-4:
+                q_app = q_app + shifts
+                q_start = q_start + shifts
+                q_end = q_end + shifts
+                q_ret = q_ret + shifts
+
         w_summary = {
             'min_fcl_clearance_mm': task.min_fcl_clearance_mm,
             'min_tip_angle_deg': task.min_tip_angle_deg,
@@ -633,12 +729,21 @@ class MissionAnimationBuilder:
                 welded_pts_map=list(welded_pts),
             ))
 
-        # 1. 安全过渡至焊前趋近位 approach_pose
-        from_home = float(np.linalg.norm(q_cur[:5] - self.home_q[:5])) < 0.05
-        ap_path = self._build_safe_arm_transition(q_cur, q_app, 14 if from_home else 12, mode='unfold' if from_home else 'direct')
+        # 1. 安全过渡至焊前趋近位 approach_pose（优先直接回放规划器 100% FCL+CoM 校验通过的空程轨迹）
         app_tcp = task.approach_pose.tcp_pose_wp.model_dump(mode='json')
-        for q_k in ap_path:
-            _push_w('WELD_APPROACH', f'阶段三 · 焊前趋近 #{task.weld_order} {task.seam_id}', q_k, False, task.approach_pose.fcl_clearance_mm, [], app_tcp)
+        if use_planned_transit and tr is not None:
+            ap_path = self._expand_verified_transit_qs(tr.waypoints_q_rad, max_step=0.11)
+            tr_clr = float(tr.min_fcl_clearance_mm)
+            for q_k in ap_path:
+                _push_w('WELD_TRANSIT', f'阶段三 · 空程过渡 #{task.weld_order} {task.seam_id}', q_k, False, tr_clr, [], app_tcp)
+        else:
+            from_home = float(np.linalg.norm(q_cur[:5] - self.home_q[:5])) < 0.05
+            ap_path = self._build_safe_arm_transition(
+                q_cur, q_app, 14 if from_home else 12, mode='unfold' if from_home else 'direct',
+                dog6=dog6, legs=legs, poly=poly,
+            )
+            for q_k in ap_path:
+                _push_w('WELD_APPROACH', f'阶段三 · 焊前趋近 #{task.weld_order} {task.seam_id}', q_k, False, task.approach_pose.fcl_clearance_mm, [], app_tcp)
 
         # 2. 趋近位下探至起弧点 weld_start
         start_tcp = task.weld_start.tcp_pose_wp.model_dump(mode='json')
@@ -649,18 +754,19 @@ class MissionAnimationBuilder:
         # 3. 沿等弧长焊接轨迹连续施焊（电弧开启 + 焊道高亮推进）
         welded: List[List[float]] = []
         sub_steps = 2 if len(wps) <= 24 else 1
+        has_shift = float(np.max(np.abs(shifts))) > 1e-4
         for wi, wp in enumerate(wps):
             welded.append(list(wp.seam_pt_map_m))
             q_wp = np.asarray(wp.q_rad, dtype=np.float64)
-            if abs(j6_shift) > 1e-4:
-                q_wp = q_wp.copy(); q_wp[5] += j6_shift
+            if has_shift:
+                q_wp = q_wp + shifts
             tcp_d = wp.tcp_pose_wp.model_dump(mode='json')
             if wi == 0 or sub_steps == 1:
                 _push_w('WELD_EXEC', f'阶段三 · 连续施焊 #{task.weld_order} {task.seam_id} ({wi + 1}/{len(wps)})', q_wp, True, wp.fcl_clearance_mm, welded, tcp_d)
             else:
                 q_prev = np.asarray(wps[wi - 1].q_rad, dtype=np.float64)
-                if abs(j6_shift) > 1e-4:
-                    q_prev = q_prev.copy(); q_prev[5] += j6_shift
+                if has_shift:
+                    q_prev = q_prev + shifts
                 for sk in range(1, sub_steps + 1):
                     u = sk / float(sub_steps)
                     _push_w('WELD_EXEC', f'阶段三 · 连续施焊 #{task.weld_order} {task.seam_id} ({wi + 1}/{len(wps)})', q_prev + (q_wp - q_prev) * u, True, wp.fcl_clearance_mm, welded, tcp_d)
@@ -675,11 +781,24 @@ class MissionAnimationBuilder:
             _push_w('WELD_RETREAT', f'阶段三 · 收弧撤回 #{task.weld_order} {task.seam_id}', q_end + (q_ret - q_end) * u, False, task.retract_pose.fcl_clearance_mm, welded, ret_tcp)
 
         if include_return_home:
-            q_home_dst = self.home_q.copy()
-            q_home_dst[5] = self._align_j6_no_wall(float(q_ret[5]), float(self.home_q[5]))
-            ret_path = self._build_safe_arm_transition(q_ret, q_home_dst, 14, mode='fold')
+            rh = st.return_home_transit
+            if (
+                rh is not None
+                and len(rh.waypoints_q_rad) >= 2
+                and float(np.max(np.abs(np.asarray(rh.waypoints_q_rad[0], dtype=np.float64) - q_ret))) < 0.08
+            ):
+                ret_path = self._expand_verified_transit_qs(rh.waypoints_q_rad, max_step=0.11)
+                rh_clr = float(rh.min_fcl_clearance_mm)
+                for q_k in ret_path:
+                    _push_w('ARM_HOME', '阶段三 · 安全折叠归位', q_k, False, rh_clr, welded)
+                return ret_path[-1].copy()
+
+            q_home_dst = unwrap_joint_vec_to_ref(q_ret, self.home_q, self.kin)
+            ret_path = self._build_safe_arm_transition(
+                q_ret, q_home_dst, 14, mode='fold', dog6=dog6, legs=legs, poly=poly,
+            )
             for q_k in ret_path:
-                _push_w('ARM_HOME', '机械臂折叠归位', q_k, False, st.min_fcl_clearance_mm, welded)
+                _push_w('ARM_HOME', '阶段三 · 安全折叠归位', q_k, False, st.min_fcl_clearance_mm, welded)
             return q_home_dst.copy()
 
         return q_ret
@@ -906,7 +1025,7 @@ class MissionAnimationBuilder:
         com_w = self.com_eval.compute_com(dm, dp, T_link0, links)
         work_phases = (
             'CAPTURE_MOVE', 'CAPTURE_SHOT',
-            'WELD_APPROACH', 'WELD_DESCEND', 'WELD_EXEC', 'WELD_RETREAT',
+            'WELD_TRANSIT', 'WELD_APPROACH', 'WELD_DESCEND', 'WELD_EXEC', 'WELD_RETREAT', 'ARM_HOME',
             'READY_APPROACH', 'SCAN_DESCEND', 'FINE_SCAN', 'SCAN_RETREAT',
         )
         phase_type = 'work' if frame.phase in work_phases else 'static'

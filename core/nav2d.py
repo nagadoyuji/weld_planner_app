@@ -379,13 +379,11 @@ def dog_pose_valid(
         if stand_shape is not None and obb_hits_obb(dog_obb, stand_shape):
             return False
         wp_shape = we.get('wp_obb') if we.get('wp_obb') is not None else we['wp_box']
-        if deck_top_z + 0.05 >= we['wp_z']:
-            if obb_hits_obb(dog_obb, wp_shape):
-                return False
-        else:
-            # 低姿/跪伏允许机身探入工件悬挑下方，但机械臂底座中心仍须保持精确 OBB 安全外退
-            if pt_in_box(arm_x_w, arm_y_w, wp_shape, arm_pad):
-                return False
+        # 硬约束：无论任何站姿或工件离地高度，严禁机器狗机身/四足钻入工件或障碍物正下方
+        if obb_hits_obb(dog_obb, wp_shape):
+            return False
+        if pt_in_box(arm_x_w, arm_y_w, wp_shape, arm_pad):
+            return False
     return True
 
 
@@ -623,7 +621,7 @@ def check_frame_obb_safe(
         if stand_shape is not None and obb_hits_obb(dog_obb, stand_shape):
             return False
         wp_shape = we.get('wp_obb') if we.get('wp_obb') is not None else we['wp_box']
-        if deck_top_z + 0.03 >= we['wp_z']:
-            if obb_hits_obb(dog_obb, wp_shape):
-                return False
+        # 硬约束：任意播放帧均严禁机器狗 OBB 进入工件或障碍物正下方投影区
+        if obb_hits_obb(dog_obb, wp_shape):
+            return False
     return True

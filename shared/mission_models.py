@@ -213,8 +213,31 @@ class WeldTrajectory(BaseModel):
     waypoints: List[WeldWaypoint] = Field(default_factory=list)
 
 
+class ArmTransitTrajectory(BaseModel):
+    """站内无碰撞/防失稳机械臂空程过渡轨迹（采集末点 -> 首缝、焊缝间空程移动、或末缝 -> 安全归位）。"""
+
+    from_label: str = Field(..., description='空程起点标识（如 W1-S1-CAP4 或 W1-S1-WELD1）')
+    to_label: str = Field(..., description='空程终点标识（如 W1-S1-WELD1 / W1-S1-WELD2 / HOME）')
+    via_mode: str = Field(
+        default='direct',
+        description='过渡规划模式（direct / outer_tuck_* / tuck_turn_untuck / home_hub / rrt_connect）',
+    )
+    num_waypoints: int = Field(..., ge=0, description='空程过渡轨迹路点数')
+    waypoints_q_rad: List[List[float]] = Field(
+        default_factory=list,
+        description='机械臂关节空间过渡路点 [[j1..j6], ...] (rad)',
+    )
+    waypoints_tcp_pose_wp: List[List[float]] = Field(
+        default_factory=list,
+        description='工件系下焊枪 TCP 6D 位姿序列 [[x, y, z, rx, ry, rz], ...] (m, rad)',
+    )
+    min_fcl_clearance_mm: float = Field(default=999.0, description='过渡全程 17 部件精确 FCL 最小间隙 (mm)')
+    min_tip_angle_deg: float = Field(default=90.0, description='过渡全程最小整机抗倾覆稳定角 (度)')
+    min_margin_m: float = Field(default=0.5, description='过渡全程最小支撑多边形裕度 (m)')
+
+
 class WeldTask(BaseModel):
-    """阶段三：单站内针对一条焊缝/焊段的完整机械臂焊接任务（趋近 -> 施焊 -> 撤回）。"""
+    """阶段三：单站内针对一条焊缝/焊段的完整机械臂焊接任务（空程过渡 -> 趋近 -> 施焊 -> 撤回）。"""
 
     task_id: str = Field(..., description='焊接任务 ID，如 W1-S1-WELD1')
     exec_order: int = Field(..., ge=1, description='站内焊接执行序号（从 1 开始）')
@@ -238,6 +261,10 @@ class WeldTask(BaseModel):
     weld_end: ArmScanKeyPose = Field(..., description='收弧焊接终点位姿')
     retract_pose: ArmScanKeyPose = Field(..., description='收弧撤回安全位（无碰、全长喷嘴检查）')
     weld_trajectory: WeldTrajectory = Field(..., description='等弧长连续焊接轨迹')
+    transit_from_prev: Optional[ArmTransitTrajectory] = Field(
+        default=None,
+        description='前序姿态（阶段二末采集点 CAPn 或上一焊缝撤回位）至本焊缝趋近位的 100% 无碰撞/防失稳空程过渡轨迹',
+    )
     min_fcl_clearance_mm: float = Field(..., description='全程最小 FCL 碰撞间隙 (mm)')
     min_tip_angle_deg: float = Field(..., description='全程最小整机抗倾覆稳定角 (度)')
     min_margin_m: float = Field(..., description='全程最小支撑多边形裕度 (m)')
@@ -265,6 +292,10 @@ class WeldStation(BaseModel):
     transit_distance_m: float = 0.0
     capture_plan: Optional[StationCapturePlan] = Field(default=None, description='阶段二：本站 n 个高覆盖/高特征点云采集配准方案')
     weld_tasks: List[WeldTask] = Field(default_factory=list, description='阶段三：本站按工艺顺序执行的焊接轨迹任务列表')
+    return_home_transit: Optional[ArmTransitTrajectory] = Field(
+        default=None,
+        description='阶段三收尾：本站末条焊缝撤回后机械臂无碰撞/防失稳折叠归位轨迹',
+    )
     scan_tasks: List[SeamScanTask] = Field(default_factory=list, description='向后兼容字段：旧版逐缝扫描任务列表')
 
 

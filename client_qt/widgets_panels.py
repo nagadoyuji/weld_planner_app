@@ -101,13 +101,18 @@ class LeftNavigatorPanel(QWidget):
         sl.addLayout(frow)
         sl.addWidget(self.ed_search)
 
-        # 焊缝表格（显示工艺顺序号、ID、状态、站位、主因）
+        # 焊缝表格（显示工艺顺序号、ID、状态、站位、主因，启用完整鼠标悬停高亮与手型指针反馈）
         self.tbl_seams = QTableWidget(0, 5)
         self.tbl_seams.setHorizontalHeaderLabels(['工艺序', '焊缝 ID', '状态', '站位', '主因'])
         self.tbl_seams.setSelectionBehavior(QTableWidget.SelectRows)
         self.tbl_seams.setSelectionMode(QTableWidget.SingleSelection)
         self.tbl_seams.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_seams.setAlternatingRowColors(True)
+        self.tbl_seams.setMouseTracking(True)
+        self.tbl_seams.viewport().setMouseTracking(True)
+        self.tbl_seams.setCursor(Qt.PointingHandCursor)
         self.tbl_seams.verticalHeader().setVisible(False)
+        self.tbl_seams.verticalHeader().setDefaultSectionSize(28)
         hdr = self.tbl_seams.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.Stretch)
@@ -115,6 +120,14 @@ class LeftNavigatorPanel(QWidget):
         hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.Stretch)
         sl.addWidget(self.tbl_seams, 1)
+
+        # 实时选中焊缝状态提示条（点击焊缝立即给出明确反馈）
+        self.lbl_sel_seam_banner = QLabel('当前未选中焊缝（单击选中并在 3D 高亮，双击预览该缝）')
+        self.lbl_sel_seam_banner.setStyleSheet(
+            'padding: 5px 8px; border-radius: 4px; background-color: #162238; '
+            'border: 1px solid #334155; color: #94a3b8; font-size: 11px;'
+        )
+        sl.addWidget(self.lbl_sel_seam_banner)
 
         # 焊缝工艺顺序调整工具组（用户新增核心需求）
         ord_box = QGroupBox('焊缝焊接顺序编排（工艺优先级）')
@@ -167,6 +180,10 @@ class LeftNavigatorPanel(QWidget):
         stl.setContentsMargins(4, 6, 4, 4)
         self.tree_stations = QTreeWidget()
         self.tree_stations.setHeaderLabels(['站位 / 采集与焊接任务', '站姿 / 工艺序', '指标'])
+        self.tree_stations.setAlternatingRowColors(True)
+        self.tree_stations.setMouseTracking(True)
+        self.tree_stations.viewport().setMouseTracking(True)
+        self.tree_stations.setCursor(Qt.PointingHandCursor)
         self.tree_stations.setColumnWidth(0, 165)
         self.tree_stations.setColumnWidth(1, 90)
         stl.addWidget(self.tree_stations)
@@ -251,11 +268,11 @@ class LeftNavigatorPanel(QWidget):
             st_txt = {'covered': '全覆', 'partially_covered': '部分', 'unreachable': '不可达'}[a.status.value]
             it2 = QTableWidgetItem(st_txt)
             it2.setTextAlignment(Qt.AlignCenter)
-            col_hex = {'covered': '#22c55e', 'partially_covered': '#f59e0b', 'unreachable': '#ef4444'}[a.status.value]
+            col_hex = {'covered': '#4ade80', 'partially_covered': '#fde047', 'unreachable': '#fca5a5'}[a.status.value]
             if a.primary_unreachable_reason.value == 'placement_or_self_occluded':
-                col_hex = '#94a3b8'
+                col_hex = '#cbd5e1'
             elif a.primary_unreachable_reason.value == 'camera_fov_occluded':
-                col_hex = '#e879f9'
+                col_hex = '#f0abfc'
             it2.setForeground(QColor(col_hex))
 
             it3 = QTableWidgetItem(','.join(a.assigned_station_ids) if a.assigned_station_ids else '—')
@@ -368,7 +385,25 @@ class LeftNavigatorPanel(QWidget):
     def _on_table_selection(self) -> None:
         sid = self.selected_seam_id()
         if sid:
+            aud = self._audit_by_id.get(sid)
+            if aud is not None:
+                st_zh = {'covered': '全覆', 'partially_covered': '部分覆盖', 'unreachable': '不可达'}[aud.status.value]
+                self.lbl_sel_seam_banner.setText(
+                    f'✓ 已选中焊缝：{sid}  |  工艺#{aud.weld_order}  |  {st_zh}'
+                )
+            else:
+                self.lbl_sel_seam_banner.setText(f'✓ 已选中焊缝：{sid}')
+            self.lbl_sel_seam_banner.setStyleSheet(
+                'padding: 5px 8px; border-radius: 4px; background-color: #172554; '
+                'border: 1px solid #38bdf8; color: #e0f2fe; font-weight: 700; font-size: 11px;'
+            )
             self.seam_selected.emit(sid)
+        else:
+            self.lbl_sel_seam_banner.setText('当前未选中焊缝（单击选中并在 3D 高亮，双击预览该缝）')
+            self.lbl_sel_seam_banner.setStyleSheet(
+                'padding: 5px 8px; border-radius: 4px; background-color: #162238; '
+                'border: 1px solid #334155; color: #94a3b8; font-size: 11px;'
+            )
 
     def _on_table_double_click(self, row: int, _col: int) -> None:
         it = self.tbl_seams.item(row, 0)
@@ -515,7 +550,13 @@ class RightInspectorPanel(QWidget):
         self.tbl_wp_report.setHorizontalHeaderLabels(['工件', '站/采/焊', '外露长度', '外露整缝', '全量长度', '主要受限'])
         self.tbl_wp_report.setEditTriggers(QTableWidget.NoEditTriggers)
         self.tbl_wp_report.setSelectionBehavior(QTableWidget.SelectRows)
+        self.tbl_wp_report.setSelectionMode(QTableWidget.SingleSelection)
+        self.tbl_wp_report.setAlternatingRowColors(True)
+        self.tbl_wp_report.setMouseTracking(True)
+        self.tbl_wp_report.viewport().setMouseTracking(True)
+        self.tbl_wp_report.setCursor(Qt.PointingHandCursor)
         self.tbl_wp_report.verticalHeader().setVisible(False)
+        self.tbl_wp_report.verticalHeader().setDefaultSectionSize(28)
         self.tbl_wp_report.setMinimumHeight(92)
         self.tbl_wp_report.setMaximumHeight(165)
         wrh = self.tbl_wp_report.horizontalHeader()
@@ -697,6 +738,7 @@ class RightInspectorPanel(QWidget):
             winfo = wps[wid]
             chk = QCheckBox(f"#{idx_w} {wid} — {winfo.get('label', wid)}")
             chk.setChecked(wid in default_order)
+            chk.setCursor(Qt.PointingHandCursor)
             self.wp_chk_layout.addWidget(chk)
             self.wp_checkboxes[wid] = chk
             self.cb_adj_wp.addItem(wid, wid)
@@ -845,7 +887,12 @@ class RightInspectorPanel(QWidget):
             )
         elif frame.weld_reach_summary:
             wr = frame.weld_reach_summary
-            arc_tag = '施焊中 🔥' if frame.weld_arc_on else '焊轨就位'
+            if frame.weld_arc_on:
+                arc_tag = '施焊中 🔥'
+            elif frame.phase == 'WELD_TRANSIT':
+                arc_tag = '空程过渡 ✈'
+            else:
+                arc_tag = '焊轨就位'
             self.lbl_weld_conc.setText(
                 f"{arc_tag} (FCL≥{wr['min_fcl_clearance_mm']}mm, 稳定角≥{wr['min_tip_angle_deg']}°, "
                 f"roll={wr['roll_deg']}°, wa={wr['work_angle_deg']}°)"
